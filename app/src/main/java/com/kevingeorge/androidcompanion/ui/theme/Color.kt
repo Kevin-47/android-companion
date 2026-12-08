@@ -1,4 +1,4 @@
-package com.example.towertoyscompanion.ui.theme
+package com.kevingeorge.androidcompanion.ui.theme
 
 import androidx.compose.ui.graphics.Color
 

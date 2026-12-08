@@ -1,4 +1,4 @@
-package com.example.towertoyscompanion
+package com.kevingeorge.androidcompanion
 
 /**
  * Represents the possible states of the WebSocket connection.
