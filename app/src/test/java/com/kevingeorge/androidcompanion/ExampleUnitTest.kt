@@ -1,4 +1,4 @@
-package com.example.towertoyscompanion
+package com.kevingeorge.androidcompanion
 
 import org.junit.Test
 
