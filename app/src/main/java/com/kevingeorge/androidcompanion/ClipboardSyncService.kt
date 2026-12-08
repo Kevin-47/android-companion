@@ -30,8 +30,8 @@ import okio.ByteString
 import java.util.concurrent.TimeUnit
 
 /**
- * Foreground service maintaining a WebSocket connection to the Windows Companion server
- * and syncing incoming clipboard text on the main thread.
+ * Foreground service maintaining a bidirectional WebSocket connection to windows-companion.
+ * Supports typed JSON [CompanionMessage] envelopes as well as legacy plain-text clipboard sync.
  * Author: kevingeorge
  */
 class ClipboardSyncService : Service() {
@@ -39,6 +39,7 @@ class ClipboardSyncService : Service() {
     private val notificationId = 1
     private val channelId = "ClipboardSyncChannel"
     private val serviceScope = CoroutineScope(Dispatchers.IO + SupervisorJob())
+    private val deviceId: String by lazy { "${Build.MANUFACTURER} ${Build.MODEL}".trim() }
 
     private lateinit var okHttpClient: OkHttpClient
     private lateinit var clipboardManager: ClipboardManager
@@ -48,6 +49,9 @@ class ClipboardSyncService : Service() {
 
     @Volatile
     private var isServiceDestroyed = false
+
+    @Volatile
+    private var pendingOutgoingText: String? = null
 
     private var reconnectionJob: Job? = null
 
@@ -60,33 +64,40 @@ class ClipboardSyncService : Service() {
             reconnectionJob?.cancel()
             ClipboardState.updateStatus(ConnectionStatus.CONNECTED)
             Log.i(TAG, "WebSocket connected")
+
+            // Identify this Android device to windows-companion.
+            val hello = CompanionMessage(
+                type = CompanionMessage.MessageType.DEVICE_INFO,
+                payload = deviceId,
+                deviceId = deviceId
+            )
+            webSocket.send(hello.toJson())
+
+            // Flush any queued outbound text (e.g., from Share Sheet before connection completed).
+            val queued = pendingOutgoingText
+            if (!queued.isNullOrEmpty()) {
+                pendingOutgoingText = null
+                sendClipboardText(queued)
+            }
         }
 
         override fun onMessage(webSocket: WebSocket, text: String) {
             if (isServiceDestroyed || this@ClipboardSyncService.webSocket !== webSocket) return
-            Log.d(TAG, "WebSocket message received (${text.length} chars)")
 
-            // ClipboardManager must be accessed on the main thread.
-            serviceScope.launch(Dispatchers.Main) {
-                if (isServiceDestroyed) return@launch
-                try {
-                    val currentClip = clipboardManager.primaryClip
-                    val currentText = if (currentClip != null && currentClip.itemCount > 0) {
-                        currentClip.getItemAt(0)?.text?.toString()
-                    } else {
-                        null
-                    }
-                    if (currentText != text) {
-                        val clip = ClipData.newPlainText("PC Sync", text)
-                        clipboardManager.setPrimaryClip(clip)
-                        ClipboardState.updateLastSyncedText(text)
-                        Log.d(TAG, "Updated phone clipboard")
-                    } else {
-                        Log.d(TAG, "Received text matches current clipboard, ignoring")
-                    }
-                } catch (e: Exception) {
-                    Log.e(TAG, "Error setting clipboard: ${e.message}", e)
+            val message = CompanionMessage.decode(text)
+            Log.d(TAG, "Received message type=${message.type} (${message.payload.length} chars)")
+
+            when (message.type) {
+                CompanionMessage.MessageType.CLIPBOARD -> applyIncomingClipboard(message.payload)
+                CompanionMessage.MessageType.PING -> {
+                    val pong = CompanionMessage(
+                        type = CompanionMessage.MessageType.PONG,
+                        payload = "pong",
+                        deviceId = deviceId
+                    )
+                    webSocket.send(pong.toJson())
                 }
+                else -> Log.d(TAG, "Unhandled message type: ${message.type}")
             }
         }
 
@@ -110,10 +121,56 @@ class ClipboardSyncService : Service() {
             this@ClipboardSyncService.webSocket = null
             ClipboardState.updateStatus(
                 ConnectionStatus.ERROR,
-                t.message ?: "Unable to reach Windows Companion server"
+                t.message ?: "Unable to reach windows-companion server"
             )
             scheduleReconnect()
         }
+    }
+
+    private fun applyIncomingClipboard(text: String) {
+        // ClipboardManager must be accessed on the main thread.
+        serviceScope.launch(Dispatchers.Main) {
+            if (isServiceDestroyed) return@launch
+            try {
+                val currentClip = clipboardManager.primaryClip
+                val currentText = if (currentClip != null && currentClip.itemCount > 0) {
+                    currentClip.getItemAt(0)?.text?.toString()
+                } else {
+                    null
+                }
+                if (currentText != text) {
+                    val clip = ClipData.newPlainText("PC Sync", text)
+                    clipboardManager.setPrimaryClip(clip)
+                    ClipboardState.updateLastSyncedText(text)
+                    Log.d(TAG, "Updated phone clipboard")
+                } else {
+                    Log.d(TAG, "Received text matches current clipboard, ignoring")
+                }
+            } catch (e: Exception) {
+                Log.e(TAG, "Error setting clipboard: ${e.message}", e)
+            }
+        }
+    }
+
+    private fun sendClipboardText(text: String): Boolean {
+        val activeSocket = webSocket
+        if (activeSocket == null || ClipboardState.connectionStatus.value != ConnectionStatus.CONNECTED) {
+            pendingOutgoingText = text
+            return false
+        }
+        val envelope = CompanionMessage(
+            type = CompanionMessage.MessageType.CLIPBOARD,
+            payload = text,
+            deviceId = deviceId
+        )
+        val sent = activeSocket.send(envelope.toJson())
+        if (sent) {
+            ClipboardState.updateLastPushedText(text)
+            Log.d(TAG, "Sent clipboard text to PC (${text.length} chars)")
+        } else {
+            Log.w(TAG, "Failed to enqueue clipboard text on WebSocket")
+        }
+        return sent
     }
 
     override fun onCreate() {
@@ -135,22 +192,41 @@ class ClipboardSyncService : Service() {
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         Log.d(TAG, "onStartCommand action=${intent?.action}")
 
-        if (intent?.action == ACTION_CONNECT) {
-            val rawAddress = intent.getStringExtra(EXTRA_SERVER_ADDRESS)
-                ?: intent.getStringExtra(EXTRA_IP_ADDRESS)
-            val config = ConnectionConfig.parse(rawAddress)
-            if (config != null) {
-                ClipboardState.updateServerAddress(config.displayAddress())
-                connectWebSocket(config)
-            } else {
-                Log.w(TAG, "CONNECT action received with invalid address: $rawAddress")
-                ClipboardState.updateStatus(ConnectionStatus.ERROR, "Invalid server address")
+        when (intent?.action) {
+            ACTION_CONNECT -> {
+                val rawAddress = intent.getStringExtra(EXTRA_SERVER_ADDRESS)
+                    ?: intent.getStringExtra(EXTRA_IP_ADDRESS)
+                val config = ConnectionConfig.parse(rawAddress)
+                if (config != null) {
+                    ClipboardState.updateServerAddress(config.displayAddress())
+                    connectWebSocket(config)
+                } else {
+                    Log.w(TAG, "CONNECT action received with invalid address: $rawAddress")
+                    ClipboardState.updateStatus(ConnectionStatus.ERROR, "Invalid server address")
+                }
             }
-        } else if (webSocket == null) {
-            val stored = ConnectionConfig.parse(ClipboardState.serverAddress.value)
-            if (stored != null) {
-                Log.i(TAG, "Service restarted, connecting to stored address")
-                connectWebSocket(stored)
+
+            ACTION_SEND_TEXT -> {
+                val text = intent.getStringExtra(EXTRA_TEXT)
+                if (!text.isNullOrEmpty()) {
+                    val sent = sendClipboardText(text)
+                    if (!sent && webSocket == null) {
+                        val stored = ConnectionConfig.parse(ClipboardState.serverAddress.value)
+                        if (stored != null) {
+                            connectWebSocket(stored)
+                        }
+                    }
+                }
+            }
+
+            else -> {
+                if (webSocket == null) {
+                    val stored = ConnectionConfig.parse(ClipboardState.serverAddress.value)
+                    if (stored != null) {
+                        Log.i(TAG, "Service restarted, connecting to stored address")
+                        connectWebSocket(stored)
+                    }
+                }
             }
         }
 
@@ -161,6 +237,7 @@ class ClipboardSyncService : Service() {
 
     override fun onDestroy() {
         isServiceDestroyed = true
+        pendingOutgoingText = null
         Log.i(TAG, "Service destroying")
         reconnectionJob?.cancel()
         val socketToClose = webSocket
@@ -245,7 +322,7 @@ class ClipboardSyncService : Service() {
 
         return NotificationCompat.Builder(this, channelId)
             .setContentTitle("android-companion Sync Active")
-            .setContentText("Clipboard sync with Windows Companion is running.")
+            .setContentText("Bidirectional clipboard sync with windows-companion is running.")
             .setSmallIcon(R.drawable.ic_launcher_foreground)
             .setContentIntent(pendingIntent)
             .setOngoing(true)
@@ -256,8 +333,10 @@ class ClipboardSyncService : Service() {
     companion object {
         private const val TAG = "ClipboardSyncService"
         const val ACTION_CONNECT = "com.kevingeorge.androidcompanion.CONNECT"
+        const val ACTION_SEND_TEXT = "com.kevingeorge.androidcompanion.SEND_TEXT"
         const val EXTRA_SERVER_ADDRESS = "com.kevingeorge.androidcompanion.SERVER_ADDRESS"
         const val EXTRA_IP_ADDRESS = "com.kevingeorge.androidcompanion.IP_ADDRESS"
+        const val EXTRA_TEXT = "com.kevingeorge.androidcompanion.TEXT"
         private const val RECONNECT_DELAY_MS = 5000L
     }
 }
