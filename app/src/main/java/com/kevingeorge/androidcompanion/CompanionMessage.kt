@@ -21,6 +21,10 @@ data class CompanionMessage(
         FILE_CHUNK("file_chunk"),
         FILE_COMPLETE("file_complete"),
         NOTIFICATION("notification"),
+        AUTH_CHALLENGE("auth_challenge"),
+        AUTH_RESPONSE("auth_response"),
+        AUTH_OK("auth_ok"),
+        AUTH_ERROR("auth_error"),
         UNKNOWN("unknown");
 
         companion object {

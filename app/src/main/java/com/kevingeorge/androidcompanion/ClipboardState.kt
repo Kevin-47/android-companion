@@ -85,6 +85,18 @@ object ClipboardState {
     private val _mirroredAppPackages = MutableStateFlow<Set<String>>(emptySet())
     val mirroredAppPackages = _mirroredAppPackages.asStateFlow()
 
+    private val _savedProfiles = MutableStateFlow<List<SavedPcProfile>>(emptyList())
+    val savedProfiles = _savedProfiles.asStateFlow()
+
+    private val _activeProfile = MutableStateFlow<SavedPcProfile?>(null)
+    val activeProfile = _activeProfile.asStateFlow()
+
+    private val _isNetworkAvailable = MutableStateFlow(true)
+    val isNetworkAvailable = _isNetworkAvailable.asStateFlow()
+
+    private val _authPromptNonce = MutableStateFlow<String?>(null)
+    val authPromptNonce = _authPromptNonce.asStateFlow()
+
     fun updateStatus(status: ConnectionStatus, errorMessage: String? = null) {
         _connectionStatus.value = status
         _lastError.value = when (status) {
@@ -152,6 +164,20 @@ object ClipboardState {
 
     fun updateMirroredAppPackages(packages: Set<String>) {
         _mirroredAppPackages.value = packages
+    }
+
+    fun updateSavedProfiles(profiles: List<SavedPcProfile>, activeProfileId: String?) {
+        _savedProfiles.value = profiles
+        _activeProfile.value = profiles.firstOrNull { it.id == activeProfileId }
+            ?: profiles.firstOrNull()
+    }
+
+    fun updateNetworkAvailable(available: Boolean) {
+        _isNetworkAvailable.value = available
+    }
+
+    fun updateAuthPromptNonce(nonce: String?) {
+        _authPromptNonce.value = nonce
     }
 
     fun setDiscovering(discovering: Boolean) {

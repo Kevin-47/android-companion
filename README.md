@@ -10,7 +10,8 @@
   <img src="https://img.shields.io/badge/Jetpack%20Compose-Material%203-4285F4?logo=jetpackcompose&logoColor=white" alt="Jetpack Compose" />
   <img src="https://img.shields.io/badge/Min%20SDK-28%20(Android%209)-3DDC84?logo=android&logoColor=white" alt="Min SDK 28" />
   <img src="https://img.shields.io/badge/Target%20SDK-34-3DDC84?logo=android&logoColor=white" alt="Target SDK 34" />
-  <img src="https://img.shields.io/badge/Transport-WebSocket%20%2B%20mDNS-0A66C2" alt="WebSocket + mDNS" />
+  <img src="https://img.shields.io/badge/Transport-WebSocket%20%2B%20WSS%20%2B%20mDNS-0A66C2" alt="WebSocket + WSS + mDNS" />
+  <img src="https://img.shields.io/badge/Architecture-Koin%20DI%20%2B%20DataStore-5C6BC0" alt="Koin DI + DataStore" />
 </p>
 
 ---
@@ -34,7 +35,10 @@
 | **Bidirectional File Transfer** | Share files/images via Share Sheet (`ACTION_SEND` / `ACTION_SEND_MULTIPLE`) or in-app picker (`FileTransferManager`), and receive PC files into `Downloads/android-companion`. |
 | **Clipboard History & Smart Actions** | Local ring-buffer (`ClipboardHistoryBuffer`, up to 25 items) with one-tap copy, re-send, and smart **Open on Phone** / **Open on PC** URL actions. |
 | **Notification Mirroring & PC Remote** | `NotificationMirrorService` with searchable per-app allowlist, plus a Compose remote deck (Media, Volume, Lock/Sleep, Open URL) over `MessageType.COMMAND`. |
-| **Typed JSON Protocol** | `CompanionMessage` JSON envelope (`clipboard`, `file_meta`, `file_chunk`, `file_complete`, `notification`, `command`, `ping/pong`, `device_info`) with plain-text fallback. |
+| **Authenticated Pairing & TLS** | Challenge/PIN & pairing-token handshake (`AUTH_CHALLENGE` / `AUTH_RESPONSE`) plus `wss://` TLS with Trust-On-First-Use (TOFU) SHA-256 certificate pinning (`TlsPinningHelper`). |
+| **Smart Network Resilience** | Exponential backoff with jitter (`ReconnectPolicy`) paired with `ConnectivityManager.NetworkCallback` (`NetworkMonitor`) for instant Wi-Fi recovery. |
+| **Multi-PC Profiles & DI** | Jetpack `DataStore` persistence (`CompanionPreferencesStore`) with automatic legacy `SharedPreferences` migration, `CompanionRepository`, and Koin DI (`AppModule`). |
+| **Typed JSON Protocol** | `CompanionMessage` JSON envelope (`clipboard`, `file_*`, `notification`, `command`, `auth_*`, `ping/pong`, `device_info`) with plain-text fallback. |
 
 ---
 
@@ -52,15 +56,18 @@ flowchart LR
         Mirror["NotificationMirrorService\n(NotificationListenerService)"]
     end
 
-    subgraph Core["State, Config & Discovery"]
+    subgraph Core["DI, Persistence & Discovery"]
+        Repo["CompanionRepository\n+ DataStore (Multi-PC Profiles)"]
         State["ClipboardState\n(StateFlows + History + Transfers)"]
-        Config["ConnectionConfig\n(URL / JSON / IP Parser)"]
-        Proto["CompanionMessage\n+ RemoteCommand / Payloads"]
+        Config["ConnectionConfig\n(URL / JSON / TLS / Token / Pin)"]
+        Proto["CompanionMessage\n+ Auth / Remote / File Payloads"]
         NSD["NsdDiscoveryManager\n(mDNS _windows-companion._tcp.)"]
     end
 
-    subgraph Service["Background Sync & Transfer"]
+    subgraph Service["Background Sync, Security & Transfer"]
         FG["ClipboardSyncService\n(Foreground Service + OkHttp WS)"]
+        TLS["TlsPinningHelper\n(wss:// TOFU Pinning)"]
+        Net["NetworkMonitor + ReconnectPolicy\n(NetworkCallback + Backoff)"]
         Files["FileTransferManager\n(Chunked WS + MediaStore)"]
         Clip["Android ClipboardManager"]
     end
@@ -68,7 +75,8 @@ flowchart LR
     PC["windows-companion\n(Windows PC on LAN)"]
 
     UI <--> VM
-    VM <--> State
+    VM <--> Repo
+    Repo <--> State
     UI --> Config
     UI --> NSD
     NSD --> State
@@ -76,23 +84,34 @@ flowchart LR
     Share --> FG
     Mirror --> FG
     UI --> FG
-    FG <--> State
+    FG <--> Repo
     FG <--> Proto
+    FG <--> TLS
+    FG <--> Net
     FG <--> Files
     FG <--> Clip
-    FG <-->|"WebSocket (LAN)"| PC
+    FG <-->|"ws:// or wss:// (LAN)"| PC
 ```
 
 ### Module Layout
 
 ```text
 app/src/main/java/com/kevingeorge/androidcompanion/
-├── MainActivity.kt               # NavigationBar host, QR scanner, Share Sheet & file picker
-├── CompanionTabs.kt              # History, Remote Control, Mirroring, and Transfers UI
-├── MainViewModel.kt              # Exposes ClipboardState flows to Compose UI
-├── ClipboardState.kt             # Reactive StateFlows for sync, history, transfers & mirror prefs
+├── AndroidCompanionApp.kt        # Application class initializing Koin DI
+├── AppModule.kt                  # Koin module wiring DataStore, Repository, NSD & ViewModel
+├── MainActivity.kt               # NavigationBar host, QR scanner, Share Sheet, PIN & profile UI
+├── CompanionTabs.kt              # Saved PCs, History, Remote Control, Mirroring, Transfers UI
+├── MainViewModel.kt              # ViewModel backed by CompanionRepository
+├── CompanionRepository.kt        # Mediates DataStore persistence and reactive ClipboardState
+├── CompanionPreferencesStore.kt  # Jetpack DataStore persistence + SharedPreferences migration
+├── SavedPcProfile.kt             # Multi-PC profile model with TLS & cert pin metadata
+├── ClipboardState.kt             # Reactive StateFlows for sync, history, transfers & profiles
 ├── ClipboardHistory.kt           # Bounded ring-buffer (25 items) & URL extraction helpers
-├── ClipboardSyncService.kt       # Foreground WebSocket service & Android ClipboardManager bridge
+├── ClipboardSyncService.kt       # Foreground WebSocket service, auth handshake & reconnect loop
+├── ReconnectPolicy.kt            # Exponential backoff with jitter
+├── NetworkMonitor.kt             # ConnectivityManager.NetworkCallback for Wi-Fi recovery
+├── TlsPinningHelper.kt           # wss:// SSLContext + TOFU SHA-256 certificate pinning
+├── PairingAuthPayload.kt         # Challenge/PIN/token auth payloads & SHA-256 digest
 ├── FileTransferManager.kt        # Chunked WebSocket file upload/download & MediaStore saving
 ├── NotificationMirrorService.kt  # NotificationListenerService forwarding alerts to PC
 ├── NotificationMirrorFilter.kt   # Pure-JVM allowlist and ongoing/summary filter rules
@@ -102,7 +121,7 @@ app/src/main/java/com/kevingeorge/androidcompanion/
 ├── RemoteCommand.kt              # Structured PC remote control actions (media, volume, power, URL)
 ├── ProtocolPayloads.kt           # FileMeta, FileChunk, FileComplete, and Notification payloads
 ├── JsonCodec.kt                  # Lightweight pure-JVM JSON helper
-├── ConnectionConfig.kt           # Flexible endpoint parser (ws/wss/http/host:port/JSON QR)
+├── ConnectionConfig.kt           # Flexible endpoint parser (ws/wss/http/host:port/JSON QR/pin)
 ├── ConnectionStatus.kt           # DISCONNECTED, CONNECTING, CONNECTED, ERROR
 └── ui/theme/                     # Material 3 color, typography, and theme definitions
 ```
@@ -118,7 +137,7 @@ Development is organized into **4 minimal, high-impact phases** so `android-comp
 | **M1** | **Phase 1 — Foundation & Stability** | Namespace setup, main-thread clipboard safety, disconnect fix, `ConnectionConfig` parser & unit tests | ✅ Completed |
 | **M2** | **Phase 2 — Bidirectional Sync & Discovery** | `CompanionMessage` JSON protocol, Share Sheet, Quick Settings Tile, mDNS (`NsdDiscoveryManager`) | ✅ Completed |
 | **M3** | **Phase 3 — Rich Sync, Files & Remote Control** | File/image transfer, clipboard history & smart URL actions, notification mirroring & PC remote deck | ✅ Completed |
-| **M4** | **Phase 4 — Security, Resilience & Architecture** | PIN/token pairing + `wss://` TLS pinning, `NetworkCallback` smart reconnect, `DataStore` & DI | 🚧 Planned |
+| **M4** | **Phase 4 — Security, Resilience & Architecture** | PIN/token pairing + `wss://` TLS pinning, `NetworkCallback` smart reconnect, `DataStore` & DI | ✅ Completed |
 
 <details>
 <summary><strong>View Detailed Phase Breakdown</strong></summary>
@@ -138,7 +157,7 @@ Development is organized into **4 minimal, high-impact phases** so `android-comp
 - **Clipboard History & Smart Actions:** Local ring-buffer of recent clips with one-tap copy, re-send, and quick URL open actions.
 - **Notification Mirroring & PC Remote Deck:** Optional `NotificationListenerService` (per-app allowlist) plus a Compose remote control deck (Play/Pause, Next/Prev, Volume, Lock/Sleep) built on `MessageType.COMMAND`.
 
-### Phase 4 — Security, Resilience & Architecture 🚧
+### Phase 4 — Security, Resilience & Architecture ✅
 - **Authenticated Pairing & TLS:** 6-digit PIN / pairing token handshake during QR/mDNS pairing and optional `wss://` with local certificate pinning (TOFU).
 - **Smart Network Resilience:** `ConnectivityManager.NetworkCallback` + exponential backoff with jitter to recover seamlessly across Wi-Fi drops.
 - **Persistence & Clean DI:** Migrate preferences to Jetpack `DataStore` (multi-PC saved profiles), extract a repository layer with Hilt/Koin, and add Compose UI tests.

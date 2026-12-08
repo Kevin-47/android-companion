@@ -70,6 +70,9 @@ dependencies {
     implementation(libs.androidx.lifecycle.service) // For background service
 
     implementation(libs.zxing.android.embedded)
+    implementation(libs.androidx.datastore.preferences)
+    implementation(libs.koin.android)
+    implementation(libs.koin.androidx.compose)
 
     // Jetpack Compose
     implementation(platform(libs.androidx.compose.bom))

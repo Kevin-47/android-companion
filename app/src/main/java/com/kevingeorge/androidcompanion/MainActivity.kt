@@ -16,7 +16,6 @@ import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.result.ActivityResultLauncher
 import androidx.activity.result.contract.ActivityResultContracts
-import androidx.activity.viewModels
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -64,6 +63,8 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.journeyapps.barcodescanner.ScanContract
 import com.journeyapps.barcodescanner.ScanOptions
 import com.kevingeorge.androidcompanion.ui.theme.AndroidCompanionTheme
+import org.koin.android.ext.android.inject
+import org.koin.androidx.viewmodel.ext.android.viewModel
 
 /**
  * Main entry point for android-companion.
@@ -72,8 +73,8 @@ import com.kevingeorge.androidcompanion.ui.theme.AndroidCompanionTheme
  */
 class MainActivity : ComponentActivity() {
 
-    private val viewModel: MainViewModel by viewModels()
-    private lateinit var nsdDiscoveryManager: NsdDiscoveryManager
+    private val viewModel: MainViewModel by viewModel()
+    private val nsdDiscoveryManager: NsdDiscoveryManager by inject()
     private var pendingTilePush = false
     private val hasNotificationAccessState = mutableStateOf(false)
 
@@ -106,7 +107,8 @@ class MainActivity : ComponentActivity() {
 
             val parsed = ConnectionConfig.parse(contents)
             if (parsed != null) {
-                applyAndConnectAddress(parsed.displayAddress())
+                val profile = SavedPcProfile.fromConnectionConfig(parsed)
+                applyAndConnectProfile(profile)
             } else {
                 val errorMsg = "Could not parse server address from QR code"
                 Log.w(TAG, "$errorMsg: $contents")
@@ -117,13 +119,6 @@ class MainActivity : ComponentActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        nsdDiscoveryManager = NsdDiscoveryManager(this)
-
-        val storedAddress = getStoredAddress()
-        viewModel.updateServerAddress(storedAddress.ifEmpty { null })
-        viewModel.updateAutoPushOnFocus(getAutoPushPref())
-        viewModel.updateNotificationMirrorEnabled(getNotificationMirrorPref())
-        viewModel.updateMirroredAppPackages(getMirroredAppsPref())
         hasNotificationAccessState.value = isNotificationListenerEnabled()
 
         handleIncomingIntent(intent)
@@ -141,17 +136,28 @@ class MainActivity : ComponentActivity() {
             val transfers by viewModel.transfers.collectAsStateWithLifecycle()
             val mirrorEnabled by viewModel.notificationMirrorEnabled.collectAsStateWithLifecycle()
             val mirroredPackages by viewModel.mirroredAppPackages.collectAsStateWithLifecycle()
+            val savedProfiles by viewModel.savedProfiles.collectAsStateWithLifecycle()
+            val activeProfile by viewModel.activeProfile.collectAsStateWithLifecycle()
+            val isNetworkAvailable by viewModel.isNetworkAvailable.collectAsStateWithLifecycle()
+            val authPromptNonce by viewModel.authPromptNonce.collectAsStateWithLifecycle()
             val hasNotificationAccess by hasNotificationAccessState
             val installedApps = remember { loadInstalledApps() }
             var selectedTab by remember { mutableIntStateOf(0) }
             var showManualDialog by remember { mutableStateOf(false) }
 
             LaunchedEffect(Unit) {
-                val initialAddress = viewModel.serverAddress.value
+                viewModel.initializePersistence()
+                val initialProfile = viewModel.activeProfile.value
+                val initialAddress = initialProfile?.displayAddress() ?: viewModel.serverAddress.value
                 if (!initialAddress.isNullOrEmpty() &&
                     viewModel.connectionStatus.value == ConnectionStatus.DISCONNECTED
                 ) {
-                    checkPermissionAndStartOrReconnectService(initialAddress)
+                    checkPermissionAndStartOrReconnectService(
+                        address = initialAddress,
+                        useTls = initialProfile?.useTls ?: false,
+                        pairingToken = initialProfile?.pairingToken.orEmpty(),
+                        certPin = initialProfile?.certPinSha256.orEmpty()
+                    )
                 }
             }
 
@@ -197,14 +203,22 @@ class MainActivity : ComponentActivity() {
                                     discoveredDevices = discoveredDevices,
                                     isDiscovering = isDiscovering,
                                     transfers = transfers,
+                                    savedProfiles = savedProfiles,
+                                    activeProfileId = activeProfile?.id,
+                                    isNetworkAvailable = isNetworkAvailable,
                                     onScanClick = { launchQrScanner() },
                                     onManualEntryClick = { showManualDialog = true },
                                     onSendClipboardClick = { pushCurrentClipboardToPc(showFeedback = true) },
                                     onSendFilesClick = { pickFilesLauncher.launch(arrayOf("*/*")) },
                                     onClearCompletedTransfers = { viewModel.clearCompletedTransfers() },
+                                    onSelectProfile = { profile -> applyAndConnectProfile(profile) },
+                                    onDeleteProfile = { profileId -> viewModel.removeProfile(profileId) },
+                                    onClearProfilePin = { profileId ->
+                                        viewModel.clearCertificatePin(profileId)
+                                        showToast("Cleared TLS certificate pin")
+                                    },
                                     onAutoPushToggle = { enabled ->
                                         viewModel.updateAutoPushOnFocus(enabled)
-                                        saveAutoPushPref(enabled)
                                     },
                                     onToggleDiscoveryClick = {
                                         if (isDiscovering) {
@@ -215,7 +229,13 @@ class MainActivity : ComponentActivity() {
                                     },
                                     onDiscoveredDeviceClick = { device ->
                                         nsdDiscoveryManager.stopDiscovery()
-                                        applyAndConnectAddress(device.displayAddress)
+                                        val profile = SavedPcProfile(
+                                            id = "${device.host}:${device.port}:ws",
+                                            name = device.name,
+                                            host = device.host,
+                                            port = device.port
+                                        )
+                                        applyAndConnectProfile(profile)
                                     },
                                     onToggleServiceClick = {
                                         val isRunning = connectionStatus == ConnectionStatus.CONNECTED ||
@@ -223,9 +243,18 @@ class MainActivity : ComponentActivity() {
                                         if (isRunning) {
                                             stopSyncService()
                                         } else {
-                                            serverAddress?.let { address ->
-                                                checkPermissionAndStartOrReconnectService(address)
-                                            } ?: showToast("Scan PC QR code or enter address first")
+                                            val profile = activeProfile
+                                            val addr = profile?.displayAddress() ?: serverAddress
+                                            if (!addr.isNullOrBlank()) {
+                                                checkPermissionAndStartOrReconnectService(
+                                                    address = addr,
+                                                    useTls = profile?.useTls ?: false,
+                                                    pairingToken = profile?.pairingToken.orEmpty(),
+                                                    certPin = profile?.certPinSha256.orEmpty()
+                                                )
+                                            } else {
+                                                showToast("Scan PC QR code or enter address first")
+                                            }
                                         }
                                     }
                                 )
@@ -265,18 +294,15 @@ class MainActivity : ComponentActivity() {
                                     },
                                     onMirrorToggle = { enabled ->
                                         viewModel.updateNotificationMirrorEnabled(enabled)
-                                        saveNotificationMirrorPref(enabled)
                                     },
                                     onToggleAppPackage = { pkg ->
                                         val updated = mirroredPackages.toMutableSet().apply {
                                             if (!add(pkg)) remove(pkg)
                                         }
                                         viewModel.updateMirroredAppPackages(updated)
-                                        saveMirroredAppsPref(updated)
                                     },
                                     onClearAllowlist = {
                                         viewModel.updateMirroredAppPackages(emptySet())
-                                        saveMirroredAppsPref(emptySet())
                                     }
                                 )
                             }
@@ -285,15 +311,36 @@ class MainActivity : ComponentActivity() {
                         if (showManualDialog) {
                             ManualAddressDialog(
                                 initialValue = serverAddress.orEmpty(),
+                                initialName = activeProfile?.name.orEmpty(),
+                                initialUseTls = activeProfile?.useTls ?: false,
+                                initialToken = activeProfile?.pairingToken.orEmpty(),
                                 onDismiss = { showManualDialog = false },
-                                onConfirm = { input ->
+                                onConfirm = { input, name, useTls, token ->
                                     val parsed = ConnectionConfig.parse(input)
                                     if (parsed != null) {
                                         showManualDialog = false
-                                        applyAndConnectAddress(parsed.displayAddress())
+                                        val merged = parsed.copy(
+                                            useTls = parsed.useTls || useTls,
+                                            pairingToken = parsed.pairingToken.ifBlank { token.trim() }
+                                        )
+                                        val profile = SavedPcProfile.fromConnectionConfig(
+                                            config = merged,
+                                            name = name.ifBlank { merged.displayAddress() }
+                                        )
+                                        applyAndConnectProfile(profile)
                                     } else {
                                         showToast("Enter a valid IP or host:port (e.g. 192.168.1.5:8081)")
                                     }
+                                }
+                            )
+                        }
+
+                        val pendingNonce = authPromptNonce
+                        if (!pendingNonce.isNullOrBlank()) {
+                            PinAuthDialog(
+                                onDismiss = { viewModel.dismissAuthPrompt() },
+                                onSubmitPin = { pin ->
+                                    submitAuthPinToService(pendingNonce, pin)
                                 }
                             )
                         }
@@ -455,11 +502,17 @@ class MainActivity : ComponentActivity() {
         discoveredDevices: List<DiscoveredDevice>,
         isDiscovering: Boolean,
         transfers: List<TransferProgress>,
+        savedProfiles: List<SavedPcProfile>,
+        activeProfileId: String?,
+        isNetworkAvailable: Boolean,
         onScanClick: () -> Unit,
         onManualEntryClick: () -> Unit,
         onSendClipboardClick: () -> Unit,
         onSendFilesClick: () -> Unit,
         onClearCompletedTransfers: () -> Unit,
+        onSelectProfile: (SavedPcProfile) -> Unit,
+        onDeleteProfile: (String) -> Unit,
+        onClearProfilePin: (String) -> Unit,
         onAutoPushToggle: (Boolean) -> Unit,
         onToggleDiscoveryClick: () -> Unit,
         onDiscoveredDeviceClick: (DiscoveredDevice) -> Unit,
@@ -504,6 +557,15 @@ class MainActivity : ComponentActivity() {
                 "PC Address: ${serverAddress ?: "Not Set"}",
                 style = MaterialTheme.typography.bodyMedium
             )
+
+            if (!isNetworkAvailable) {
+                Text(
+                    "Wi-Fi / Network offline — will auto-reconnect when available",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.error,
+                    textAlign = TextAlign.Center
+                )
+            }
 
             if (!lastSyncedText.isNullOrEmpty()) {
                 Text(
@@ -575,6 +637,14 @@ class MainActivity : ComponentActivity() {
             TransfersCard(
                 transfers = transfers,
                 onClearCompleted = onClearCompletedTransfers
+            )
+
+            SavedPcsCard(
+                profiles = savedProfiles,
+                activeProfileId = activeProfileId,
+                onSelectProfile = onSelectProfile,
+                onDeleteProfile = onDeleteProfile,
+                onClearPin = onClearProfilePin
             )
 
             Row(
@@ -659,25 +729,54 @@ class MainActivity : ComponentActivity() {
     @Composable
     private fun ManualAddressDialog(
         initialValue: String,
+        initialName: String,
+        initialUseTls: Boolean,
+        initialToken: String,
         onDismiss: () -> Unit,
-        onConfirm: (String) -> Unit
+        onConfirm: (address: String, name: String, useTls: Boolean, token: String) -> Unit
     ) {
         var text by remember { mutableStateOf(initialValue) }
+        var name by remember { mutableStateOf(initialName) }
+        var useTls by remember { mutableStateOf(initialUseTls) }
+        var token by remember { mutableStateOf(initialToken) }
 
         AlertDialog(
             onDismissRequest = onDismiss,
-            title = { Text("PC Server Address") },
+            title = { Text("PC Server Profile") },
             text = {
-                OutlinedTextField(
-                    value = text,
-                    onValueChange = { text = it },
-                    label = { Text("Host or IP:Port") },
-                    placeholder = { Text("192.168.1.5:8081") },
-                    singleLine = true
-                )
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    OutlinedTextField(
+                        value = name,
+                        onValueChange = { name = it },
+                        label = { Text("PC Name (optional)") },
+                        placeholder = { Text("Workstation") },
+                        singleLine = true
+                    )
+                    OutlinedTextField(
+                        value = text,
+                        onValueChange = { text = it },
+                        label = { Text("Host or IP:Port") },
+                        placeholder = { Text("192.168.1.5:8081") },
+                        singleLine = true
+                    )
+                    OutlinedTextField(
+                        value = token,
+                        onValueChange = { token = it },
+                        label = { Text("Pairing Token / PIN (optional)") },
+                        singleLine = true
+                    )
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text("Use TLS (wss://)", style = MaterialTheme.typography.bodyMedium)
+                        Switch(checked = useTls, onCheckedChange = { useTls = it })
+                    }
+                }
             },
             confirmButton = {
-                TextButton(onClick = { onConfirm(text) }) {
+                TextButton(onClick = { onConfirm(text, name, useTls, token) }) {
                     Text("Connect")
                 }
             },
@@ -689,10 +788,56 @@ class MainActivity : ComponentActivity() {
         )
     }
 
-    private fun applyAndConnectAddress(address: String) {
-        viewModel.updateServerAddress(address)
-        saveServerAddress(address)
-        checkPermissionAndStartOrReconnectService(address)
+    @Composable
+    private fun PinAuthDialog(
+        onDismiss: () -> Unit,
+        onSubmitPin: (String) -> Unit
+    ) {
+        var pin by remember { mutableStateOf("") }
+
+        AlertDialog(
+            onDismissRequest = onDismiss,
+            title = { Text("Enter PC Pairing PIN") },
+            text = {
+                OutlinedTextField(
+                    value = pin,
+                    onValueChange = { pin = it.take(12) },
+                    label = { Text("6-digit PIN from windows-companion") },
+                    singleLine = true
+                )
+            },
+            confirmButton = {
+                TextButton(
+                    onClick = { if (pin.isNotBlank()) onSubmitPin(pin.trim()) }
+                ) {
+                    Text("Verify")
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = onDismiss) {
+                    Text("Cancel")
+                }
+            }
+        )
+    }
+
+    private fun applyAndConnectProfile(profile: SavedPcProfile) {
+        viewModel.saveAndSelectProfile(profile)
+        checkPermissionAndStartOrReconnectService(
+            address = profile.displayAddress(),
+            useTls = profile.useTls,
+            pairingToken = profile.pairingToken,
+            certPin = profile.certPinSha256
+        )
+    }
+
+    private fun submitAuthPinToService(nonce: String, pin: String) {
+        val serviceIntent = Intent(this, ClipboardSyncService::class.java).apply {
+            action = ClipboardSyncService.ACTION_SUBMIT_AUTH_PIN
+            putExtra(ClipboardSyncService.EXTRA_AUTH_NONCE, nonce)
+            putExtra(ClipboardSyncService.EXTRA_AUTH_PIN, pin)
+        }
+        startCompanionService(serviceIntent)
     }
 
     private fun launchQrScanner() {
@@ -704,92 +849,58 @@ class MainActivity : ComponentActivity() {
         scanQrCodeLauncher.launch(options)
     }
 
-    private fun checkPermissionAndStartOrReconnectService(address: String) {
+    private var pendingConnectTls = false
+    private var pendingConnectToken = ""
+    private var pendingConnectPin = ""
+
+    private fun checkPermissionAndStartOrReconnectService(
+        address: String,
+        useTls: Boolean = false,
+        pairingToken: String = "",
+        certPin: String = ""
+    ) {
         if (address.isBlank()) {
             showToast("Server address is invalid.")
             return
         }
+        pendingConnectTls = useTls
+        pendingConnectToken = pairingToken
+        pendingConnectPin = certPin
 
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
             if (ContextCompat.checkSelfPermission(this, Manifest.permission.POST_NOTIFICATIONS)
                 == PackageManager.PERMISSION_GRANTED
             ) {
-                startOrReconnectService(address)
+                startOrReconnectService(address, useTls, pairingToken, certPin)
             } else {
                 requestPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
             }
         } else {
-            startOrReconnectService(address)
+            startOrReconnectService(address, useTls, pairingToken, certPin)
         }
     }
 
-    private fun startOrReconnectService(address: String) {
+    private fun startOrReconnectService(
+        address: String,
+        useTls: Boolean = pendingConnectTls,
+        pairingToken: String = pendingConnectToken,
+        certPin: String = pendingConnectPin
+    ) {
         val serviceIntent = Intent(this, ClipboardSyncService::class.java).apply {
             action = ClipboardSyncService.ACTION_CONNECT
             putExtra(ClipboardSyncService.EXTRA_SERVER_ADDRESS, address)
+            putExtra(ClipboardSyncService.EXTRA_USE_TLS, useTls)
+            putExtra(ClipboardSyncService.EXTRA_PAIRING_TOKEN, pairingToken)
+            putExtra(ClipboardSyncService.EXTRA_CERT_PIN, certPin)
         }
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-            startForegroundService(serviceIntent)
-        } else {
-            startService(serviceIntent)
-        }
-        Log.d(TAG, "Sent ACTION_CONNECT for $address")
+        startCompanionService(serviceIntent)
+        Log.d(TAG, "Sent ACTION_CONNECT for $address (tls=$useTls)")
     }
 
     private fun stopSyncService() {
         val serviceIntent = Intent(this, ClipboardSyncService::class.java)
         stopService(serviceIntent)
         Log.d(TAG, "Sent stopService intent")
-    }
-
-    private fun saveServerAddress(address: String) {
-        getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)?.edit()?.apply {
-            putString(KEY_SERVER_ADDRESS, address)
-            apply()
-        }
-    }
-
-    private fun getStoredAddress(): String {
-        val sharedPref = getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-        return sharedPref.getString(KEY_SERVER_ADDRESS, "")
-            ?: sharedPref.getString(LEGACY_KEY_SERVER_IP, "")
-            ?: ""
-    }
-
-    private fun saveAutoPushPref(enabled: Boolean) {
-        getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)?.edit()?.apply {
-            putBoolean(KEY_AUTO_PUSH_ON_FOCUS, enabled)
-            apply()
-        }
-    }
-
-    private fun getAutoPushPref(): Boolean {
-        val sharedPref = getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-        return sharedPref.getBoolean(KEY_AUTO_PUSH_ON_FOCUS, false)
-    }
-
-    private fun saveNotificationMirrorPref(enabled: Boolean) {
-        getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)?.edit()?.apply {
-            putBoolean(KEY_NOTIFICATION_MIRROR_ENABLED, enabled)
-            apply()
-        }
-    }
-
-    private fun getNotificationMirrorPref(): Boolean {
-        val sharedPref = getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-        return sharedPref.getBoolean(KEY_NOTIFICATION_MIRROR_ENABLED, false)
-    }
-
-    private fun saveMirroredAppsPref(packages: Set<String>) {
-        getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)?.edit()?.apply {
-            putStringSet(KEY_MIRRORED_APP_PACKAGES, packages)
-            apply()
-        }
-    }
-
-    private fun getMirroredAppsPref(): Set<String> {
-        val sharedPref = getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-        return sharedPref.getStringSet(KEY_MIRRORED_APP_PACKAGES, emptySet())?.toSet() ?: emptySet()
     }
 
     private fun isNotificationListenerEnabled(): Boolean {
@@ -824,12 +935,6 @@ class MainActivity : ComponentActivity() {
 
     companion object {
         private const val TAG = "MainActivity"
-        private const val PREFS_NAME = "companion_prefs"
-        private const val KEY_SERVER_ADDRESS = "server_address"
-        private const val LEGACY_KEY_SERVER_IP = "server_ip"
-        private const val KEY_AUTO_PUSH_ON_FOCUS = "auto_push_on_focus"
-        private const val KEY_NOTIFICATION_MIRROR_ENABLED = "notification_mirror_enabled"
-        private const val KEY_MIRRORED_APP_PACKAGES = "mirrored_app_packages"
         const val ACTION_PUSH_CLIPBOARD_FROM_TILE = "com.kevingeorge.androidcompanion.PUSH_FROM_TILE"
     }
 }

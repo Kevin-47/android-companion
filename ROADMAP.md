@@ -14,7 +14,7 @@ This roadmap organizes development into **4 minimal, high-impact phases** so `an
 | **M1** | Phase 1 — Foundation & Stability | Reliable foreground service, flexible endpoint parsing, unit tests | ✅ Completed |
 | **M2** | Phase 2 — Bidirectional Sync & Auto-Discovery | Typed JSON protocol, Android → PC push, zero-config mDNS | ✅ Completed |
 | **M3** | Phase 3 — Rich Sync, Files & Remote Control | File/image transfer, clip history, notifications & PC remote deck | ✅ Completed |
-| **M4** | Phase 4 — Security, Resilience & Architecture | PIN/TLS pairing, smart network recovery, `DataStore` & DI | 🚧 Planned |
+| **M4** | Phase 4 — Security, Resilience & Architecture | PIN/TLS pairing, smart network recovery, `DataStore` & DI | ✅ Completed |
 
 ---
 
@@ -49,11 +49,11 @@ This roadmap organizes development into **4 minimal, high-impact phases** so `an
 
 ---
 
-## Phase 4 — Security, Resilience & Architecture (Planned)
+## Phase 4 — Security, Resilience & Architecture (Completed)
 1. **Authenticated Pairing & Encrypted Transport**
-   - Challenge/token handshake during QR and mDNS pairing (e.g., 6-digit PIN or pairing token) and optional TLS (`wss://`) with Trust-On-First-Use (TOFU) certificate pinning.
+   - Implemented `PairingAuthPayload` (`AUTH_CHALLENGE`, `AUTH_RESPONSE`, `AUTH_OK`, `AUTH_ERROR`) with SHA-256 challenge digest, interactive 6-digit PIN dialog, and `TlsPinningHelper` for `wss://` with Trust-On-First-Use (TOFU) SHA-256 certificate pinning.
 2. **Smart Network Resilience**
-   - Exponential backoff with jitter + `ConnectivityManager.NetworkCallback` to reconnect immediately when Wi-Fi switches or recovers.
+   - Implemented `ReconnectPolicy` (exponential backoff with jitter) and `NetworkMonitor` (`ConnectivityManager.NetworkCallback`) to trigger immediate reconnection when Wi-Fi recovers.
 3. **Persistence, DI & Test Coverage**
-   - Migrate `SharedPreferences` to Jetpack `DataStore` with multi-PC saved device profiles.
-   - Introduce a repository layer + Hilt/Koin DI to decouple `ClipboardState`, plus Compose UI and service integration tests.
+   - Migrated preferences to Jetpack `DataStore` (`CompanionPreferencesStore`) with automatic legacy `SharedPreferences` migration and multi-PC `SavedPcProfile` switching.
+   - Added `CompanionRepository`, Koin DI (`AppModule`, `AndroidCompanionApp`), `Phase4SecurityAndResilienceTest`, and `MainScreenComposeTest`.

@@ -28,23 +28,30 @@ import okhttp3.Response
 import okhttp3.WebSocket
 import okhttp3.WebSocketListener
 import okio.ByteString
-import java.util.concurrent.TimeUnit
+import org.koin.core.component.KoinComponent
+import org.koin.core.component.inject
 
 /**
  * Foreground service maintaining a bidirectional WebSocket connection to windows-companion.
  * Supports typed JSON [CompanionMessage] envelopes as well as legacy plain-text clipboard sync.
  * Author: kevingeorge
  */
-class ClipboardSyncService : Service() {
+class ClipboardSyncService : Service(), KoinComponent {
 
+    private val repository: CompanionRepository by inject()
     private val notificationId = 1
     private val channelId = "ClipboardSyncChannel"
     private val serviceScope = CoroutineScope(Dispatchers.IO + SupervisorJob())
     private val deviceId: String by lazy { "${Build.MANUFACTURER} ${Build.MODEL}".trim() }
+    private val reconnectPolicy = ReconnectPolicy()
 
     private lateinit var okHttpClient: OkHttpClient
     private lateinit var clipboardManager: ClipboardManager
     private lateinit var fileTransferManager: FileTransferManager
+    private lateinit var networkMonitor: NetworkMonitor
+
+    @Volatile
+    private var activeConfig: ConnectionConfig? = null
 
     @Volatile
     private var webSocket: WebSocket? = null
@@ -64,6 +71,7 @@ class ClipboardSyncService : Service() {
                 return
             }
             reconnectionJob?.cancel()
+            reconnectPolicy.reset()
             ClipboardState.updateStatus(ConnectionStatus.CONNECTED)
             Log.i(TAG, "WebSocket connected")
 
@@ -94,6 +102,18 @@ class ClipboardSyncService : Service() {
                 CompanionMessage.MessageType.FILE_META -> fileTransferManager.handleIncomingMeta(message.payload)
                 CompanionMessage.MessageType.FILE_CHUNK -> fileTransferManager.handleIncomingChunk(message.payload)
                 CompanionMessage.MessageType.FILE_COMPLETE -> fileTransferManager.handleIncomingComplete(message.payload)
+                CompanionMessage.MessageType.AUTH_CHALLENGE -> handleAuthChallenge(webSocket, message.payload)
+                CompanionMessage.MessageType.AUTH_OK -> {
+                    ClipboardState.updateAuthPromptNonce(null)
+                    Log.i(TAG, "Pairing authentication succeeded")
+                }
+                CompanionMessage.MessageType.AUTH_ERROR -> {
+                    ClipboardState.updateAuthPromptNonce(null)
+                    ClipboardState.updateStatus(
+                        ConnectionStatus.ERROR,
+                        message.payload.ifBlank { "Authentication rejected by PC" }
+                    )
+                }
                 CompanionMessage.MessageType.PING -> {
                     val pong = CompanionMessage(
                         type = CompanionMessage.MessageType.PONG,
@@ -184,13 +204,30 @@ class ClipboardSyncService : Service() {
         createNotificationChannel()
         startForeground(notificationId, createNotification())
 
-        okHttpClient = OkHttpClient.Builder()
-            .pingInterval(30, TimeUnit.SECONDS)
-            .build()
+        okHttpClient = TlsPinningHelper.buildOkHttpClient(
+            useTls = false,
+            expectedPinSha256 = "",
+            onTofuPinCaptured = {}
+        )
 
         clipboardManager = ContextCompat.getSystemService(this, ClipboardManager::class.java)
             ?: throw IllegalStateException("ClipboardManager not available.")
         fileTransferManager = FileTransferManager(this)
+        networkMonitor = NetworkMonitor(
+            context = this,
+            onNetworkAvailable = {
+                val cfg = resolveActiveConfig()
+                if (!isServiceDestroyed && cfg != null && webSocket == null) {
+                    Log.i(TAG, "Network recovered; triggering immediate reconnect")
+                    reconnectPolicy.reset()
+                    reconnectionJob?.cancel()
+                    connectWebSocket(cfg)
+                }
+            },
+            onNetworkLost = {
+                Log.w(TAG, "Active network lost")
+            }
+        ).also { it.start() }
 
         Log.i(TAG, "Service created")
     }
@@ -202,10 +239,20 @@ class ClipboardSyncService : Service() {
             ACTION_CONNECT -> {
                 val rawAddress = intent.getStringExtra(EXTRA_SERVER_ADDRESS)
                     ?: intent.getStringExtra(EXTRA_IP_ADDRESS)
-                val config = ConnectionConfig.parse(rawAddress)
-                if (config != null) {
-                    ClipboardState.updateServerAddress(config.displayAddress())
-                    connectWebSocket(config)
+                val useTls = intent.getBooleanExtra(EXTRA_USE_TLS, false)
+                val token = intent.getStringExtra(EXTRA_PAIRING_TOKEN).orEmpty()
+                val pin = intent.getStringExtra(EXTRA_CERT_PIN).orEmpty()
+                val parsed = ConnectionConfig.parse(rawAddress)
+                if (parsed != null) {
+                    val merged = parsed.copy(
+                        useTls = parsed.useTls || useTls,
+                        pairingToken = parsed.pairingToken.ifBlank { token },
+                        certPinSha256 = parsed.certPinSha256.ifBlank { pin }
+                    )
+                    activeConfig = merged
+                    ClipboardState.updateServerAddress(merged.displayAddress())
+                    reconnectPolicy.reset()
+                    connectWebSocket(merged)
                 } else {
                     Log.w(TAG, "CONNECT action received with invalid address: $rawAddress")
                     ClipboardState.updateStatus(ConnectionStatus.ERROR, "Invalid server address")
@@ -255,6 +302,21 @@ class ClipboardSyncService : Service() {
                 }
             }
 
+            ACTION_SUBMIT_AUTH_PIN -> {
+                val nonce = intent.getStringExtra(EXTRA_AUTH_NONCE).orEmpty()
+                val pin = intent.getStringExtra(EXTRA_AUTH_PIN).orEmpty()
+                if (nonce.isNotBlank() && pin.isNotBlank()) {
+                    val response = AuthResponsePayload.create(
+                        nonce = nonce,
+                        token = activeConfig?.pairingToken.orEmpty(),
+                        pin = pin,
+                        deviceId = deviceId
+                    )
+                    sendTypedMessage(CompanionMessage.MessageType.AUTH_RESPONSE, response.toJson())
+                    ClipboardState.updateAuthPromptNonce(null)
+                }
+            }
+
             else -> {
                 if (webSocket == null) {
                     val stored = ConnectionConfig.parse(ClipboardState.serverAddress.value)
@@ -275,6 +337,7 @@ class ClipboardSyncService : Service() {
         isServiceDestroyed = true
         pendingOutgoingText = null
         Log.i(TAG, "Service destroying")
+        networkMonitor.stop()
         reconnectionJob?.cancel()
         fileTransferManager.closeAllSessions()
         val socketToClose = webSocket
@@ -301,8 +364,54 @@ class ClipboardSyncService : Service() {
         Log.i(TAG, "Connecting to $serverUrl")
         ClipboardState.updateStatus(ConnectionStatus.CONNECTING)
 
+        val profilePin = config.certPinSha256.ifBlank {
+            ClipboardState.activeProfile.value?.certPinSha256.orEmpty()
+        }
+        okHttpClient.dispatcher.executorService.shutdown()
+        okHttpClient = TlsPinningHelper.buildOkHttpClient(
+            useTls = config.useTls,
+            expectedPinSha256 = profilePin,
+            onTofuPinCaptured = { capturedPin ->
+                val profileId = ClipboardState.activeProfile.value?.id
+                if (profileId != null) {
+                    serviceScope.launch {
+                        repository.updateCertificatePin(profileId, capturedPin)
+                    }
+                }
+            }
+        )
+
         val request = Request.Builder().url(serverUrl).build()
         webSocket = okHttpClient.newWebSocket(request, webSocketListener)
+    }
+
+    private fun resolveActiveConfig(): ConnectionConfig? {
+        return activeConfig
+            ?: ClipboardState.activeProfile.value?.toConnectionConfig()
+            ?: ConnectionConfig.parse(ClipboardState.serverAddress.value)
+    }
+
+    private fun handleAuthChallenge(socket: WebSocket, rawPayload: String) {
+        val challenge = AuthChallengePayload.decode(rawPayload) ?: return
+        val preconfiguredToken = activeConfig?.pairingToken
+            ?: ClipboardState.activeProfile.value?.pairingToken.orEmpty()
+
+        if (preconfiguredToken.isNotBlank() || !challenge.requiresPin) {
+            val response = AuthResponsePayload.create(
+                nonce = challenge.nonce,
+                token = preconfiguredToken,
+                pin = "",
+                deviceId = deviceId
+            )
+            val msg = CompanionMessage(
+                type = CompanionMessage.MessageType.AUTH_RESPONSE,
+                payload = response.toJson(),
+                deviceId = deviceId
+            )
+            socket.send(msg.toJson())
+        } else {
+            ClipboardState.updateAuthPromptNonce(challenge.nonce)
+        }
     }
 
     private fun scheduleReconnect() {
@@ -311,17 +420,18 @@ class ClipboardSyncService : Service() {
             Log.d(TAG, "Reconnect already scheduled")
             return
         }
-        val config = ConnectionConfig.parse(ClipboardState.serverAddress.value)
+        val config = resolveActiveConfig()
         if (config == null) {
             Log.w(TAG, "Cannot schedule reconnect, server address is missing or invalid")
             ClipboardState.updateStatus(ConnectionStatus.ERROR, "Server address is missing")
             return
         }
 
+        val delayMs = reconnectPolicy.nextDelayMs()
         reconnectionJob = serviceScope.launch {
             try {
-                Log.i(TAG, "Scheduling reconnect in ${RECONNECT_DELAY_MS / 1000}s")
-                delay(RECONNECT_DELAY_MS)
+                Log.i(TAG, "Scheduling reconnect (attempt=${reconnectPolicy.currentAttempt()}) in ${delayMs}ms")
+                delay(delayMs)
                 if (!isServiceDestroyed) {
                     connectWebSocket(config)
                 }
@@ -387,12 +497,17 @@ class ClipboardSyncService : Service() {
         const val ACTION_SEND_FILES = "com.kevingeorge.androidcompanion.SEND_FILES"
         const val ACTION_SEND_COMMAND = "com.kevingeorge.androidcompanion.SEND_COMMAND"
         const val ACTION_SEND_NOTIFICATION = "com.kevingeorge.androidcompanion.SEND_NOTIFICATION"
+        const val ACTION_SUBMIT_AUTH_PIN = "com.kevingeorge.androidcompanion.SUBMIT_AUTH_PIN"
         const val EXTRA_SERVER_ADDRESS = "com.kevingeorge.androidcompanion.SERVER_ADDRESS"
         const val EXTRA_IP_ADDRESS = "com.kevingeorge.androidcompanion.IP_ADDRESS"
+        const val EXTRA_USE_TLS = "com.kevingeorge.androidcompanion.USE_TLS"
+        const val EXTRA_PAIRING_TOKEN = "com.kevingeorge.androidcompanion.PAIRING_TOKEN"
+        const val EXTRA_CERT_PIN = "com.kevingeorge.androidcompanion.CERT_PIN"
         const val EXTRA_TEXT = "com.kevingeorge.androidcompanion.TEXT"
         const val EXTRA_FILE_URIS = "com.kevingeorge.androidcompanion.FILE_URIS"
         const val EXTRA_COMMAND_JSON = "com.kevingeorge.androidcompanion.COMMAND_JSON"
         const val EXTRA_NOTIFICATION_JSON = "com.kevingeorge.androidcompanion.NOTIFICATION_JSON"
-        private const val RECONNECT_DELAY_MS = 5000L
+        const val EXTRA_AUTH_NONCE = "com.kevingeorge.androidcompanion.AUTH_NONCE"
+        const val EXTRA_AUTH_PIN = "com.kevingeorge.androidcompanion.AUTH_PIN"
     }
 }

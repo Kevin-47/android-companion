@@ -49,6 +49,67 @@ data class InstalledAppInfo(
 )
 
 @Composable
+fun SavedPcsCard(
+    profiles: List<SavedPcProfile>,
+    activeProfileId: String?,
+    onSelectProfile: (SavedPcProfile) -> Unit,
+    onDeleteProfile: (String) -> Unit,
+    onClearPin: (String) -> Unit
+) {
+    if (profiles.isEmpty()) return
+
+    Card(modifier = Modifier.fillMaxWidth(0.95f)) {
+        Column(
+            modifier = Modifier.padding(12.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            Text("Saved PCs", style = MaterialTheme.typography.titleSmall)
+
+            profiles.forEachIndexed { index, profile ->
+                if (index > 0) HorizontalDivider()
+                val isActive = profile.id == activeProfileId
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clickable { onSelectProfile(profile) }
+                        .padding(vertical = 4.dp),
+                    verticalArrangement = Arrangement.spacedBy(4.dp)
+                ) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            val title = if (isActive) "${profile.name} (Active)" else profile.name
+                            Text(title, style = MaterialTheme.typography.bodyMedium)
+                            val flags = buildList {
+                                add(if (profile.useTls) "TLS" else "WS")
+                                if (profile.pairingToken.isNotBlank()) add("Token")
+                                if (profile.certPinSha256.isNotBlank()) add("Pinned")
+                            }.joinToString(" · ")
+                            Text(
+                                "${profile.displayAddress()} · $flags",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                        if (profile.certPinSha256.isNotBlank()) {
+                            TextButton(onClick = { onClearPin(profile.id) }) {
+                                Text("Unpin")
+                            }
+                        }
+                        TextButton(onClick = { onDeleteProfile(profile.id) }) {
+                            Text("Remove")
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
 fun TransfersCard(
     transfers: List<TransferProgress>,
     onClearCompleted: () -> Unit
