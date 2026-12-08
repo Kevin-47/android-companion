@@ -1,30 +1,39 @@
-package com.example.towertoyscompanion // Use your actual package name
+package com.kevingeorge.androidcompanion
 
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
 
 /**
- * Simple singleton object to hold the application's shared state.
- * For more complex apps, consider Dependency Injection (Hilt/Koin) and Repositories.
+ * Shared reactive state for connection status, server address, and recent sync metadata.
+ * Author: kevingeorge
  */
 object ClipboardState {
-    // Holds the current connection status, defaults to DISCONNECTED
     private val _connectionStatus = MutableStateFlow(ConnectionStatus.DISCONNECTED)
-    val connectionStatus = _connectionStatus.asStateFlow() // Expose as immutable StateFlow
+    val connectionStatus = _connectionStatus.asStateFlow()
 
-    // Holds the last known/set server IP address
-    private val _serverIp = MutableStateFlow<String?>(null)
-    val serverIp = _serverIp.asStateFlow() // Expose as immutable StateFlow
+    private val _serverAddress = MutableStateFlow<String?>(null)
+    val serverAddress = _serverAddress.asStateFlow()
 
-    /** Updates the connection status. Called by ClipboardSyncService. */
-    fun updateStatus(status: ConnectionStatus) {
+    private val _lastError = MutableStateFlow<String?>(null)
+    val lastError = _lastError.asStateFlow()
+
+    private val _lastSyncedText = MutableStateFlow<String?>(null)
+    val lastSyncedText = _lastSyncedText.asStateFlow()
+
+    fun updateStatus(status: ConnectionStatus, errorMessage: String? = null) {
         _connectionStatus.value = status
-        println("ClipboardState: Status updated to $status")
+        _lastError.value = when (status) {
+            ConnectionStatus.ERROR -> errorMessage
+            ConnectionStatus.CONNECTED, ConnectionStatus.DISCONNECTED -> null
+            ConnectionStatus.CONNECTING -> _lastError.value
+        }
     }
 
-    /** Updates the server IP. Called by MainViewModel/MainActivity. */
-    fun updateServerIp(ip: String?) {
-        _serverIp.value = ip
-        println("ClipboardState: Server IP updated to $ip")
+    fun updateServerAddress(address: String?) {
+        _serverAddress.value = address
+    }
+
+    fun updateLastSyncedText(text: String?) {
+        _lastSyncedText.value = text
     }
 }
