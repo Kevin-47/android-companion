@@ -19,5 +19,5 @@ dependencyResolutionManagement {
     }
 }
 
-rootProject.name = "TowerToys Companion"
+rootProject.name = "android-companion"
 include(":app")

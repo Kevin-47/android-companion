@@ -5,11 +5,11 @@ plugins {
 }
 
 android {
-    namespace = "com.example.towertoyscompanion"
+    namespace = "com.kevingeorge.androidcompanion"
     compileSdk = 36
 
     defaultConfig {
-        applicationId = "com.example.towertoyscompanion"
+        applicationId = "com.kevingeorge.androidcompanion"
         minSdk = 28
         targetSdk = 34
         versionCode = 1
@@ -40,7 +40,7 @@ android {
     buildFeatures {
         compose = true
     }
-    packagingOptions {
+    packaging {
         resources {
             excludes += "/META-INF/{AL2.0,LGPL2.1}"
         }

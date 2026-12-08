@@ -1,9 +1,9 @@
 <resources xmlns:tools="http://schemas.android.com/tools">
     <!-- Base application theme. -->
-    <style name="Base.Theme.ShowerToysCompanion" parent="Theme.Material3.DayNight.NoActionBar">
+    <style name="Base.Theme.AndroidCompanion" parent="Theme.Material3.DayNight.NoActionBar">
         <!-- Customize your light theme here. -->
         <!-- <item name="colorPrimary">@color/my_light_primary</item> -->
     </style>
 
-    <style name="Theme.ShowerToysCompanion" parent="Base.Theme.ShowerToysCompanion" />
+    <style name="Theme.AndroidCompanion" parent="Base.Theme.AndroidCompanion" />
 </resources>
