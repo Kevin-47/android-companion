@@ -16,15 +16,14 @@ This roadmap splits upcoming work into focused phases so `android-companion` and
 
 ---
 
-## Phase 2 — Bidirectional Sync & Auto-Discovery
+## Phase 2 — Bidirectional Sync & Auto-Discovery (Completed)
 1. **Typed JSON Message Protocol**
-   - Define a shared envelope (`type`, `payload`, `timestamp`, `deviceId`) so clipboard, pings, commands, and metadata share one WebSocket channel cleanly with `windows-companion`.
+   - Implemented `CompanionMessage` (`type`, `payload`, `timestamp`, `deviceId`) with backward-compatible plain-text fallback and unit tests in `CompanionMessageTest`.
 2. **Android → Windows Clipboard Push**
-   - Work around Android 10+ background clipboard restrictions cleanly using:
-     - Android **Share Sheet** (`ACTION_SEND` for `text/plain`) to send selected text/links directly to Windows.
-     - A **Quick Settings Tile** and foreground-resume sync check to push the current Android clipboard on demand.
+   - Added Android **Share Sheet** (`ACTION_SEND` `text/plain`) support in `MainActivity` & `AndroidManifest.xml`.
+   - Added **Quick Settings Tile** (`ClipboardTileService`) and **Send Clipboard to PC** + **Auto-push clipboard on open** controls.
 3. **Zero-Config LAN Discovery (mDNS / NSD)**
-   - Use Android `NsdManager` to discover `_windows-companion._tcp` advertised by `windows-companion`, eliminating manual IP entry when IPs change via DHCP.
+   - Implemented `NsdDiscoveryManager` (`NsdManager` + `MulticastLock`) to discover `_windows-companion._tcp.` on local Wi-Fi with 1-tap connect in the UI.
 
 ---
 

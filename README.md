@@ -8,11 +8,13 @@ The Android companion app for [Kevin-47/windows-companion](https://github.com/Ke
 
 `android-companion` connects to `windows-companion` over your local Wi-Fi network using WebSockets, enabling real-time clipboard synchronization and laying the foundation for cross-device workflows between Windows and Android.
 
-## Features (Phase 1)
+## Features (Phases 1 & 2)
 
-- **QR Code & Manual Pairing:** Pair with `windows-companion` by scanning its QR code (supports `ws://`, `wss://`, `http://`, `host:port`, or JSON payloads) or entering the PC address manually.
-- **PC → Android Clipboard Sync:** Foreground service (`ClipboardSyncService`) receives clipboard text from Windows and updates the Android clipboard safely on the main thread.
-- **Connection Lifecycle & Status:** Live connection state (`Disconnected`, `Connecting`, `Connected`, `Error`), last synced text preview, and manual Connect/Disconnect control.
+- **QR Code, Manual & mDNS Pairing:** Pair with `windows-companion` by scanning its QR code, entering `IP:PORT` manually, or discovering nearby PCs over LAN via mDNS (`_windows-companion._tcp.`).
+- **Bidirectional Clipboard Sync:**
+  - **PC → Android:** Foreground service (`ClipboardSyncService`) receives clipboard text from Windows and updates the Android clipboard safely on the main thread.
+  - **Android → PC:** Push your Android clipboard using the **Send Clipboard to PC** button, the **Auto-push clipboard on open** toggle, the **Send to PC** Quick Settings tile, or Android's **Share Sheet** (`text/plain`).
+- **Typed JSON Protocol:** Uses a `CompanionMessage` JSON envelope (`type`, `payload`, `timestamp`, `deviceId`) with automatic fallback for legacy plain-text payloads.
 
 ## How to Use
 
