@@ -1,6 +1,5 @@
-package com.example.towertoyscompanion // Use your actual package name
+package com.kevingeorge.androidcompanion
 
-// Android Core & Lifecycle Imports
 import android.Manifest
 import android.content.Context
 import android.content.Intent
@@ -8,216 +7,247 @@ import android.content.pm.PackageManager
 import android.os.Build
 import android.os.Bundle
 import android.util.Log
-import android.widget.Toast // For user feedback
+import android.widget.Toast
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.result.ActivityResultLauncher
 import androidx.activity.result.contract.ActivityResultContracts
-import androidx.activity.viewModels // For by viewModels()
-import androidx.core.content.ContextCompat
-import androidx.lifecycle.compose.collectAsStateWithLifecycle // Recommended for observing flows
-
-// Jetpack Compose UI Imports
-import androidx.compose.foundation.layout.*
+import androidx.activity.viewModels
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
-import androidx.compose.material3.CircularProgressIndicator // For connecting state
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
-import androidx.compose.runtime.* // For Composable, remember, getValue, etc.
+import androidx.compose.material3.TextButton
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
-
-// App Specific Imports
-import com.example.towertoyscompanion.ui.theme.TowerToysCompanionTheme
+import androidx.core.content.ContextCompat
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.journeyapps.barcodescanner.ScanContract
 import com.journeyapps.barcodescanner.ScanOptions
+import com.kevingeorge.androidcompanion.ui.theme.AndroidCompanionTheme
 
-// Assuming ConnectionStatus, ClipboardState, MainViewModel are defined in their files
-
+/**
+ * Main entry point for android-companion.
+ * Author: kevingeorge
+ */
 class MainActivity : ComponentActivity() {
 
-    // Get a reference to the ViewModel, scoped to this Activity's lifecycle
     private val viewModel: MainViewModel by viewModels()
 
-    // --- Permission Launcher ---
     private val requestPermissionLauncher =
-        registerForActivityResult(ActivityResultContracts.RequestPermission()) { isGranted: Boolean ->
+        registerForActivityResult(ActivityResultContracts.RequestPermission()) { isGranted ->
             if (isGranted) {
-                println("Notification permission granted.")
-                // Permission granted, now try to start/connect using the ViewModel's current IP
-                viewModel.serverIp.value?.let { ip ->
-                    startOrReconnectService(ip) // Trigger service start via Intent
-                } ?: run {
-                    showToast("IP address not set. Scan QR code.")
-                }
+                Log.d(TAG, "Notification permission granted")
             } else {
-                println("Notification permission denied.")
-                ClipboardState.updateStatus(ConnectionStatus.ERROR) // Update state
-                showToast("Notification permission denied. Service cannot run.")
+                Log.w(TAG, "Notification permission denied; foreground notification will be hidden")
+                showToast("Notification permission denied. Sync will run without status notification.")
             }
+            // Start service regardless on Android 13+: foreground service still functions even if notification is hidden.
+            viewModel.serverAddress.value?.let { address ->
+                startOrReconnectService(address)
+            } ?: showToast("Server address not set. Scan QR code or enter address.")
         }
 
-    // --- QR Code Scanner Launcher ---
     private val scanQrCodeLauncher: ActivityResultLauncher<ScanOptions> =
         registerForActivityResult(ScanContract()) { result ->
             val contents = result.contents
             if (contents == null) {
-                println("QR Scan cancelled.")
-                showToast("QR Scan Cancelled")
+                Log.d(TAG, "QR scan cancelled")
+                showToast("QR scan cancelled")
+                return@registerForActivityResult
+            }
+
+            Log.d(TAG, "QR scan result: $contents")
+            val parsed = ConnectionConfig.parse(contents)
+            if (parsed != null) {
+                val address = parsed.displayAddress()
+                applyAndConnectAddress(address)
             } else {
-                println("QR Scan successful: $contents")
-                try {
-                    // Assuming URL format like http://IP:PORT/ or ws://IP:PORT/
-                    val ipAddress = contents.substringAfter("://").substringBefore(":")
-                    if (ipAddress.isNotEmpty()) {
-                        println("Extracted IP: $ipAddress")
-                        viewModel.updateServerIp(ipAddress) // Update ViewModel/State
-                        saveServerIp(ipAddress)             // Save locally
-                        checkPermissionAndStartOrReconnectService(ipAddress) // Start/Reconnect
-                    } else {
-                        val errorMsg = "Could not parse IP from QR code: $contents"
-                        println(errorMsg)
-                        ClipboardState.updateStatus(ConnectionStatus.ERROR)
-                        showToast(errorMsg)
-                    }
-                } catch (e: Exception) {
-                    val errorMsg = "Error parsing QR code: ${e.message}"
-                    Log.e("MainActivity", errorMsg, e)
-                    println(errorMsg)
-                    ClipboardState.updateStatus(ConnectionStatus.ERROR)
-                    showToast(errorMsg)
-                }
+                val errorMsg = "Could not parse server address from QR code"
+                Log.w(TAG, "$errorMsg: $contents")
+                ClipboardState.updateStatus(ConnectionStatus.ERROR, errorMsg)
+                showToast(errorMsg)
             }
         }
 
-    // --- Activity Lifecycle ---
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
 
-        // Load stored IP and update ViewModel state initially
-        val storedIp = getStoredIp()
-        if (storedIp.isNotEmpty()) {
-            viewModel.updateServerIp(storedIp)
+        val storedAddress = getStoredAddress()
+        if (storedAddress.isNotEmpty()) {
+            viewModel.updateServerAddress(storedAddress)
         } else {
-            viewModel.updateServerIp(null) // Ensure state is null if nothing stored
+            viewModel.updateServerAddress(null)
         }
 
         setContent {
-            // Observe state flows directly from the ViewModel using lifecycle-aware collection
             val connectionStatus by viewModel.connectionStatus.collectAsStateWithLifecycle()
-            val serverIp by viewModel.serverIp.collectAsStateWithLifecycle()
+            val serverAddress by viewModel.serverAddress.collectAsStateWithLifecycle()
+            val lastError by viewModel.lastError.collectAsStateWithLifecycle()
+            val lastSyncedText by viewModel.lastSyncedText.collectAsStateWithLifecycle()
+            var showManualDialog by remember { mutableStateOf(false) }
 
-            // Derived state for button logic/text
-            val isServicePotentiallyRunning = connectionStatus != ConnectionStatus.DISCONNECTED
-
-            // Effect to attempt initial connection if IP exists and state is Disconnected
-            // This runs once when the composable enters the composition or if key values change
-            LaunchedEffect(serverIp, connectionStatus) {
-                // Only attempt auto-connect if we have an IP and are currently disconnected
-                val currentIp = serverIp
-                if (!currentIp.isNullOrEmpty() && connectionStatus == ConnectionStatus.DISCONNECTED) {
-                    println("Attempting initial service start with IP: $currentIp")
-                    // Use the local, non-null copy 'currentIp' here
-                    checkPermissionAndStartOrReconnectService(currentIp)
+            // Auto-connect only once on initial launch when a stored address exists.
+            LaunchedEffect(Unit) {
+                val initialAddress = viewModel.serverAddress.value
+                if (!initialAddress.isNullOrEmpty() &&
+                    viewModel.connectionStatus.value == ConnectionStatus.DISCONNECTED
+                ) {
+                    Log.d(TAG, "Initial auto-connect to $initialAddress")
+                    checkPermissionAndStartOrReconnectService(initialAddress)
                 }
             }
 
-            TowerToysCompanionTheme {
+            AndroidCompanionTheme {
                 Surface(
                     modifier = Modifier.fillMaxSize(),
                     color = MaterialTheme.colorScheme.background
                 ) {
-                    // Pass observed state and event handlers down to the Composable UI
                     MainScreen(
                         connectionStatus = connectionStatus,
-                        serverIp = serverIp,
-                        onScanClick = { launchQrScanner() }, // Call method to launch scanner
-                        onToggleServiceClick = { // Toggle start/stop logic
-                            if (isServicePotentiallyRunning) {
-                                stopSyncService() // Send intent to stop
+                        serverAddress = serverAddress,
+                        lastError = lastError,
+                        lastSyncedText = lastSyncedText,
+                        onScanClick = { launchQrScanner() },
+                        onManualEntryClick = { showManualDialog = true },
+                        onToggleServiceClick = {
+                            val isRunning = connectionStatus == ConnectionStatus.CONNECTED ||
+                                connectionStatus == ConnectionStatus.CONNECTING
+                            if (isRunning) {
+                                stopSyncService()
                             } else {
-                                // Start service only if we have an IP
-                                serverIp?.let { ip ->
-                                    checkPermissionAndStartOrReconnectService(ip)
-                                } ?: run {
-                                    println("Cannot start: No IP Address. Scan QR Code.")
-                                    showToast("Scan PC QR code first")
-                                }
+                                serverAddress?.let { address ->
+                                    checkPermissionAndStartOrReconnectService(address)
+                                } ?: showToast("Scan PC QR code or enter address first")
                             }
                         }
                     )
+
+                    if (showManualDialog) {
+                        ManualAddressDialog(
+                            initialValue = serverAddress.orEmpty(),
+                            onDismiss = { showManualDialog = false },
+                            onConfirm = { input ->
+                                val parsed = ConnectionConfig.parse(input)
+                                if (parsed != null) {
+                                    showManualDialog = false
+                                    applyAndConnectAddress(parsed.displayAddress())
+                                } else {
+                                    showToast("Enter a valid IP or host:port (e.g. 192.168.1.5:8081)")
+                                }
+                            }
+                        )
+                    }
                 }
             }
         }
     }
 
-    // --- UI Composable ---
     @Composable
     fun MainScreen(
         connectionStatus: ConnectionStatus,
-        serverIp: String?,
+        serverAddress: String?,
+        lastError: String?,
+        lastSyncedText: String?,
         onScanClick: () -> Unit,
+        onManualEntryClick: () -> Unit,
         onToggleServiceClick: () -> Unit
     ) {
         Column(
-            modifier = Modifier.fillMaxSize().padding(16.dp),
+            modifier = Modifier
+                .fillMaxSize()
+                .padding(24.dp),
             verticalArrangement = Arrangement.spacedBy(16.dp, Alignment.CenterVertically),
             horizontalAlignment = Alignment.CenterHorizontally
         ) {
-            Text("TowerToys Companion", style = MaterialTheme.typography.headlineLarge) // Use Large headline
-            Spacer(modifier = Modifier.height(24.dp)) // Add more space
+            Text("android-companion", style = MaterialTheme.typography.headlineLarge)
+            Text(
+                "Windows Companion Bridge",
+                style = MaterialTheme.typography.bodyMedium,
+                color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
+            Spacer(modifier = Modifier.height(16.dp))
 
-            // Display connection status text and color
-            val statusText: String
-            val statusColor: Color
-            when (connectionStatus) {
-                ConnectionStatus.DISCONNECTED -> {
-                    statusText = "Disconnected"
-                    statusColor = MaterialTheme.colorScheme.onSurfaceVariant // Default text color
-                }
-                ConnectionStatus.CONNECTING -> {
-                    statusText = "Connecting..."
-                    statusColor = Color(0xFFFFA500) // Orange color
-                }
-                ConnectionStatus.CONNECTED -> {
-                    statusText = "Connected"
-                    statusColor = Color(0xFF008000) // Green color
-                }
-                ConnectionStatus.ERROR -> {
-                    statusText = "Connection Error"
-                    statusColor = MaterialTheme.colorScheme.error // Theme's error color (usually red)
-                }
+            val (statusText, statusColor) = when (connectionStatus) {
+                ConnectionStatus.DISCONNECTED -> "Disconnected" to MaterialTheme.colorScheme.onSurfaceVariant
+                ConnectionStatus.CONNECTING -> "Connecting..." to Color(0xFFFFA500)
+                ConnectionStatus.CONNECTED -> "Connected" to Color(0xFF2E7D32)
+                ConnectionStatus.ERROR -> "Connection Error" to MaterialTheme.colorScheme.error
             }
+
             Row(verticalAlignment = Alignment.CenterVertically) {
                 Text("Status: ")
                 Text(statusText, color = statusColor, style = MaterialTheme.typography.titleMedium)
                 if (connectionStatus == ConnectionStatus.CONNECTING) {
                     CircularProgressIndicator(
-                        modifier = Modifier.size(20.dp).padding(start = 8.dp),
+                        modifier = Modifier
+                            .padding(start = 8.dp)
+                            .size(18.dp),
                         strokeWidth = 2.dp
                     )
                 }
             }
 
-            Text("PC Address: ${serverIp ?: "Not Set"}", style = MaterialTheme.typography.bodyMedium)
-            Spacer(modifier = Modifier.height(16.dp))
+            Text(
+                "PC Address: ${serverAddress ?: "Not Set"}",
+                style = MaterialTheme.typography.bodyMedium
+            )
 
-            // Scan Button
-            Button(onClick = onScanClick) {
+            if (!lastSyncedText.isNullOrEmpty()) {
+                Text(
+                    text = "Last Synced: $lastSyncedText",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis,
+                    textAlign = TextAlign.Center
+                )
+            }
+
+            Spacer(modifier = Modifier.height(8.dp))
+
+            Button(
+                onClick = onScanClick,
+                modifier = Modifier.fillMaxWidth(0.75f)
+            ) {
                 Text("Scan PC QR Code")
             }
 
-            // Connect/Disconnect Button
+            OutlinedButton(
+                onClick = onManualEntryClick,
+                modifier = Modifier.fillMaxWidth(0.75f)
+            ) {
+                Text("Enter Address Manually")
+            }
+
             Button(
                 onClick = onToggleServiceClick,
-                // Enable button only if an IP address has been set
-                enabled = !serverIp.isNullOrEmpty() && connectionStatus != ConnectionStatus.CONNECTING // Disable while connecting
+                enabled = !serverAddress.isNullOrEmpty() && connectionStatus != ConnectionStatus.CONNECTING,
+                modifier = Modifier.fillMaxWidth(0.75f)
             ) {
-                // Change button text based on current connection status
                 val buttonText = when (connectionStatus) {
                     ConnectionStatus.DISCONNECTED, ConnectionStatus.ERROR -> "Connect"
                     ConnectionStatus.CONNECTING -> "Connecting..."
@@ -226,11 +256,10 @@ class MainActivity : ComponentActivity() {
                 Text(buttonText)
             }
 
-            // Show more helpful error message text if status is ERROR
             if (connectionStatus == ConnectionStatus.ERROR) {
-                Spacer(modifier = Modifier.height(8.dp))
+                Spacer(modifier = Modifier.height(4.dp))
                 Text(
-                    "Connection Failed.\nCheck PC server is running, Wi-Fi is the same, and IP is correct.",
+                    text = lastError ?: "Connection failed. Check Windows Companion server, Wi-Fi, and address.",
                     color = MaterialTheme.colorScheme.error,
                     textAlign = TextAlign.Center,
                     style = MaterialTheme.typography.bodySmall
@@ -239,88 +268,114 @@ class MainActivity : ComponentActivity() {
         }
     }
 
-    // --- Helper Functions ---
+    @Composable
+    private fun ManualAddressDialog(
+        initialValue: String,
+        onDismiss: () -> Unit,
+        onConfirm: (String) -> Unit
+    ) {
+        var text by remember { mutableStateOf(initialValue) }
+
+        AlertDialog(
+            onDismissRequest = onDismiss,
+            title = { Text("PC Server Address") },
+            text = {
+                OutlinedTextField(
+                    value = text,
+                    onValueChange = { text = it },
+                    label = { Text("Host or IP:Port") },
+                    placeholder = { Text("192.168.1.5:8081") },
+                    singleLine = true
+                )
+            },
+            confirmButton = {
+                TextButton(onClick = { onConfirm(text) }) {
+                    Text("Connect")
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = onDismiss) {
+                    Text("Cancel")
+                }
+            }
+        )
+    }
+
+    private fun applyAndConnectAddress(address: String) {
+        viewModel.updateServerAddress(address)
+        saveServerAddress(address)
+        checkPermissionAndStartOrReconnectService(address)
+    }
 
     private fun launchQrScanner() {
         val options = ScanOptions().apply {
-            setPrompt("Scan QR code from TowerToys")
+            setPrompt("Scan QR code from windows-companion")
             setDesiredBarcodeFormats(ScanOptions.QR_CODE)
-            setOrientationLocked(false) // Keep unlocked
-//            setBeepEnabled(false)
+            setOrientationLocked(false)
         }
         scanQrCodeLauncher.launch(options)
     }
 
-    // Checks permission, then calls startOrReconnectService
-    private fun checkPermissionAndStartOrReconnectService(ipAddress: String) {
-        if (ipAddress.isEmpty()) {
-            println("Cannot start/reconnect: IP Address is empty.")
-            showToast("IP Address is invalid.")
+    private fun checkPermissionAndStartOrReconnectService(address: String) {
+        if (address.isBlank()) {
+            showToast("Server address is invalid.")
             return
         }
 
-        val actionToSendIntent = { startOrReconnectService(ipAddress) } // Lambda to execute
-
-        // Check for Notification permission (Android 13+)
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-            when {
-                ContextCompat.checkSelfPermission(this, Manifest.permission.POST_NOTIFICATIONS)
-                        == PackageManager.PERMISSION_GRANTED -> {
-                    actionToSendIntent() // Permission OK
-                }
-                // Optional: Add rationale handling if desired
-                // shouldShowRequestPermissionRationale(...) -> { ... }
-                else -> {
-                    // Request permission directly
-                    println("Requesting notification permission.")
-                    requestPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
-                }
+            if (ContextCompat.checkSelfPermission(this, Manifest.permission.POST_NOTIFICATIONS)
+                == PackageManager.PERMISSION_GRANTED
+            ) {
+                startOrReconnectService(address)
+            } else {
+                requestPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
             }
         } else {
-            actionToSendIntent() // No permission needed on older versions
+            startOrReconnectService(address)
         }
     }
 
-    // Helper to actually send the intent to the service
-    private fun startOrReconnectService(ipAddress: String) {
+    private fun startOrReconnectService(address: String) {
         val serviceIntent = Intent(this, ClipboardSyncService::class.java).apply {
-            action = ClipboardSyncService.ACTION_CONNECT // Service handles if it's start or reconnect
-            putExtra(ClipboardSyncService.EXTRA_IP_ADDRESS, ipAddress)
+            action = ClipboardSyncService.ACTION_CONNECT
+            putExtra(ClipboardSyncService.EXTRA_SERVER_ADDRESS, address)
         }
-        // Use startForegroundService for reliability, especially on Android 8+
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
             startForegroundService(serviceIntent)
         } else {
             startService(serviceIntent)
         }
-        println("MainActivity: Sent ACTION_CONNECT intent with IP: $ipAddress")
-        // Let the service update the connection status via ClipboardState
+        Log.d(TAG, "Sent ACTION_CONNECT for $address")
     }
 
-
-    // Function to stop the service
     private fun stopSyncService() {
         val serviceIntent = Intent(this, ClipboardSyncService::class.java)
         stopService(serviceIntent)
-        println("MainActivity: Sent stopService intent.")
-        // The service's onDestroy should update ClipboardState status to DISCONNECTED
+        Log.d(TAG, "Sent stopService intent")
     }
 
-    // --- SharedPreferences (Keep for now) ---
-    private fun saveServerIp(ipAddress: String) {
-        getSharedPreferences("companion_prefs", Context.MODE_PRIVATE)?.edit()?.apply {
-            putString("server_ip", ipAddress)
+    private fun saveServerAddress(address: String) {
+        getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)?.edit()?.apply {
+            putString(KEY_SERVER_ADDRESS, address)
             apply()
         }
     }
 
-    private fun getStoredIp(): String {
-        val sharedPref = getSharedPreferences("companion_prefs", Context.MODE_PRIVATE)
-        return sharedPref.getString("server_ip", "") ?: ""
+    private fun getStoredAddress(): String {
+        val sharedPref = getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        return sharedPref.getString(KEY_SERVER_ADDRESS, "")
+            ?: sharedPref.getString(LEGACY_KEY_SERVER_IP, "")
+            ?: ""
     }
 
-    // --- Utility for showing Toast messages ---
     private fun showToast(message: String) {
         Toast.makeText(this, message, Toast.LENGTH_SHORT).show()
+    }
+
+    companion object {
+        private const val TAG = "MainActivity"
+        private const val PREFS_NAME = "companion_prefs"
+        private const val KEY_SERVER_ADDRESS = "server_address"
+        private const val LEGACY_KEY_SERVER_IP = "server_ip"
     }
 }

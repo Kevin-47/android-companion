@@ -1,26 +1,26 @@
-package com.example.towertoyscompanion // Use your actual package name
+package com.kevingeorge.androidcompanion
 
-// Android Core Imports
 import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.PendingIntent
 import android.app.Service
-import android.content.* // For ContextCompat, ClipboardManager, ClipData
+import android.content.ClipData
+import android.content.ClipboardManager
+import android.content.Intent
 import android.os.Build
 import android.os.IBinder
+import android.util.Log
 import androidx.core.app.NotificationCompat
 import androidx.core.content.ContextCompat
-
-// Coroutines
-import kotlinx.coroutines.* // Import coroutines base
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
-
-// OkHttp (Networking)
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.Response
@@ -29,239 +29,206 @@ import okhttp3.WebSocketListener
 import okio.ByteString
 import java.util.concurrent.TimeUnit
 
+/**
+ * Foreground service maintaining a WebSocket connection to the Windows Companion server
+ * and syncing incoming clipboard text on the main thread.
+ * Author: kevingeorge
+ */
 class ClipboardSyncService : Service() {
 
     private val notificationId = 1
     private val channelId = "ClipboardSyncChannel"
-    private val serviceScope = CoroutineScope(Dispatchers.IO + Job()) // Scope for background tasks
+    private val serviceScope = CoroutineScope(Dispatchers.IO + SupervisorJob())
 
-    // Networking
     private lateinit var okHttpClient: OkHttpClient
-    private var webSocket: WebSocket? = null
-
-    // Reconnection Logic
-    private var reconnectionJob: Job? = null // Holds the coroutine job for retrying
-    private val RECONNECT_DELAY_MS = 5000L // Delay before retrying (5 seconds)
-
-    // Clipboard Manager (needed for writing)
     private lateinit var clipboardManager: ClipboardManager
 
-    // --- Phone-to-PC functionality is disabled due to Android 10+ background restrictions ---
-    /*
-    private val clipboardListener = ClipboardManager.OnPrimaryClipChangedListener {
-        handlePhoneClipboardChange()
-    }
-    */
+    @Volatile
+    private var webSocket: WebSocket? = null
 
-    // --- WebSocket Listener ---
+    @Volatile
+    private var isServiceDestroyed = false
+
+    private var reconnectionJob: Job? = null
+
     private val webSocketListener = object : WebSocketListener() {
         override fun onOpen(webSocket: WebSocket, response: Response) {
-            super.onOpen(webSocket, response)
-            this@ClipboardSyncService.webSocket = webSocket
-            ClipboardState.updateStatus(ConnectionStatus.CONNECTED) // Update global state
-            reconnectionJob?.cancel() // Cancel any pending reconnect attempts on success
-            println("WebSocket: Connection Opened")
+            if (isServiceDestroyed || this@ClipboardSyncService.webSocket !== webSocket) {
+                webSocket.close(1000, "Stale connection")
+                return
+            }
+            reconnectionJob?.cancel()
+            ClipboardState.updateStatus(ConnectionStatus.CONNECTED)
+            Log.i(TAG, "WebSocket connected")
         }
 
         override fun onMessage(webSocket: WebSocket, text: String) {
-            super.onMessage(webSocket, text)
-            println("WebSocket: Message Received: $text")
+            if (isServiceDestroyed || this@ClipboardSyncService.webSocket !== webSocket) return
+            Log.d(TAG, "WebSocket message received (${text.length} chars)")
 
-            // Prevent feedback loops: only set if text is different
-            if (clipboardManager.primaryClip?.getItemAt(0)?.text?.toString() != text) {
-                val clip = ClipData.newPlainText("PC Sync", text)
+            // ClipboardManager must be accessed on the main thread.
+            serviceScope.launch(Dispatchers.Main) {
+                if (isServiceDestroyed) return@launch
                 try {
-                    clipboardManager.setPrimaryClip(clip)
-                    println("ClipboardSyncService: Updated phone clipboard.")
+                    val currentClip = clipboardManager.primaryClip
+                    val currentText = if (currentClip != null && currentClip.itemCount > 0) {
+                        currentClip.getItemAt(0)?.text?.toString()
+                    } else {
+                        null
+                    }
+                    if (currentText != text) {
+                        val clip = ClipData.newPlainText("PC Sync", text)
+                        clipboardManager.setPrimaryClip(clip)
+                        ClipboardState.updateLastSyncedText(text)
+                        Log.d(TAG, "Updated phone clipboard")
+                    } else {
+                        Log.d(TAG, "Received text matches current clipboard, ignoring")
+                    }
                 } catch (e: Exception) {
-                    // Catch potential SecurityExceptions, although foreground service *should* allow writes
-                    println("ClipboardSyncService: Error setting clipboard: ${e.message}")
+                    Log.e(TAG, "Error setting clipboard: ${e.message}", e)
                 }
-            } else {
-                println("ClipboardSyncService: Received text matches current clipboard, ignoring.")
             }
         }
 
         override fun onMessage(webSocket: WebSocket, bytes: ByteString) {
-            super.onMessage(webSocket, bytes)
-            println("WebSocket: Binary Message Received (Ignoring)")
+            Log.d(TAG, "Binary message received (${bytes.size} bytes), ignoring")
         }
 
         override fun onClosing(webSocket: WebSocket, code: Int, reason: String) {
-            super.onClosing(webSocket, code, reason)
-            println("WebSocket: Closing: $code / $reason")
+            Log.i(TAG, "WebSocket closing: $code / $reason")
+            if (isServiceDestroyed || this@ClipboardSyncService.webSocket !== webSocket) return
             this@ClipboardSyncService.webSocket = null
             ClipboardState.updateStatus(ConnectionStatus.DISCONNECTED)
-            // Schedule reconnect if closure wasn't intentional (e.g., service stopping)
-            if (code != 1000 && code != 1001) { // 1000=Normal, 1001=Going Away
+            if (code != 1000 && code != 1001) {
                 scheduleReconnect()
             }
         }
 
         override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
-            super.onFailure(webSocket, t, response)
-            println("WebSocket: Failure: ${t.message}")
+            Log.e(TAG, "WebSocket failure: ${t.message}", t)
+            if (isServiceDestroyed || this@ClipboardSyncService.webSocket !== webSocket) return
             this@ClipboardSyncService.webSocket = null
-            ClipboardState.updateStatus(ConnectionStatus.ERROR)
-            // Schedule reconnect on failure
+            ClipboardState.updateStatus(
+                ConnectionStatus.ERROR,
+                t.message ?: "Unable to reach Windows Companion server"
+            )
             scheduleReconnect()
         }
-    } // End of webSocketListener
-
+    }
 
     override fun onCreate() {
         super.onCreate()
+        isServiceDestroyed = false
         createNotificationChannel()
-        startForeground(notificationId, createNotification()) // Promote to foreground
+        startForeground(notificationId, createNotification())
 
-        // Initialize OkHttp Client
         okHttpClient = OkHttpClient.Builder()
-            .pingInterval(30, TimeUnit.SECONDS) // Keep connection alive
+            .pingInterval(30, TimeUnit.SECONDS)
             .build()
 
-        // Get ClipboardManager
         clipboardManager = ContextCompat.getSystemService(this, ClipboardManager::class.java)
             ?: throw IllegalStateException("ClipboardManager not available.")
 
-        // Disabling listener due to background restrictions
-        // clipboardManager.addPrimaryClipChangedListener(clipboardListener)
-
-        println("ClipboardSyncService: Service Created.")
+        Log.i(TAG, "Service created")
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
-        println("ClipboardSyncService: onStartCommand received.")
+        Log.d(TAG, "onStartCommand action=${intent?.action}")
 
-        // Handle specific action (e.g., connect/reconnect with a new IP)
         if (intent?.action == ACTION_CONNECT) {
-            val newIp = intent.getStringExtra(EXTRA_IP_ADDRESS)
-            if (!newIp.isNullOrEmpty()) {
-                println("Received CONNECT action with IP: $newIp")
-                ClipboardState.updateServerIp(newIp) // Update global IP state
-                // Trigger connection logic (will close old if needed)
-                connectWebSocket()
+            val rawAddress = intent.getStringExtra(EXTRA_SERVER_ADDRESS)
+                ?: intent.getStringExtra(EXTRA_IP_ADDRESS)
+            val config = ConnectionConfig.parse(rawAddress)
+            if (config != null) {
+                ClipboardState.updateServerAddress(config.displayAddress())
+                connectWebSocket(config)
             } else {
-                println("CONNECT action received without IP.")
+                Log.w(TAG, "CONNECT action received with invalid address: $rawAddress")
+                ClipboardState.updateStatus(ConnectionStatus.ERROR, "Invalid server address")
             }
-        } else if (webSocket == null && !ClipboardState.serverIp.value.isNullOrEmpty()) {
-            // If service restarted or started without specific action, try connecting if we have an IP
-            println("Service started/restarted, attempting connection with stored IP.")
-            connectWebSocket()
+        } else if (webSocket == null) {
+            val stored = ConnectionConfig.parse(ClipboardState.serverAddress.value)
+            if (stored != null) {
+                Log.i(TAG, "Service restarted, connecting to stored address")
+                connectWebSocket(stored)
+            }
         }
 
-        return START_STICKY // Restart service if killed
+        return START_STICKY
     }
 
-    override fun onBind(intent: Intent?): IBinder? {
-        return null // Not using binding
-    }
+    override fun onBind(intent: Intent?): IBinder? = null
 
     override fun onDestroy() {
+        isServiceDestroyed = true
+        Log.i(TAG, "Service destroying")
+        reconnectionJob?.cancel()
+        val socketToClose = webSocket
+        webSocket = null
+        socketToClose?.close(1000, "Service shutting down")
+        serviceScope.cancel()
+        okHttpClient.dispatcher.executorService.shutdown()
+        ClipboardState.updateStatus(ConnectionStatus.DISCONNECTED)
         super.onDestroy()
-        println("ClipboardSyncService: Service Destroying...")
-        reconnectionJob?.cancel() // Cancel any pending reconnect attempts
-        serviceScope.cancel() // Cancel all service coroutines
-        webSocket?.close(1000, "Service shutting down") // Close WebSocket
-        // Note: OkHttp dispatcher shutdown might happen automatically or could be added back if needed
-        // okHttpClient.dispatcher.executorService.shutdown()
-
-        // Disabling listener due to background restrictions
-        // clipboardManager.removePrimaryClipChangedListener(clipboardListener)
-
-        ClipboardState.updateStatus(ConnectionStatus.DISCONNECTED) // Update global state
-        println("ClipboardSyncService: Service Destroyed.")
     }
 
-    // --- Phone-to-PC functionality is disabled ---
-    /*
-    private fun handlePhoneClipboardChange() { ... }
-    */
-
-    // --- Connection Logic ---
-
-    /**
-     * Attempts to establish a WebSocket connection.
-     * Closes any existing connection and cancels pending reconnects first.
-     */
-    private fun connectWebSocket() {
-        // Cancel any previous/pending automatic reconnect attempts
+    private fun connectWebSocket(config: ConnectionConfig) {
+        if (isServiceDestroyed) return
         reconnectionJob?.cancel()
 
-        // Close existing socket if it exists
-        if (webSocket != null) {
-            println("WebSocket: Closing existing connection before new attempt.")
-            webSocket?.close(1001, "New connection requested") // 1001 = Going Away
+        val previousSocket = webSocket
+        if (previousSocket != null) {
+            Log.d(TAG, "Closing existing connection before new attempt")
             webSocket = null
+            previousSocket.close(1001, "New connection requested")
         }
 
-        // Get the current IP from the shared state
-        val serverIp = ClipboardState.serverIp.value
-        if (serverIp.isNullOrEmpty()) {
-            println("WebSocket: Connection failed, no IP address set.")
-            ClipboardState.updateStatus(ConnectionStatus.ERROR) // Update state
-            // Optionally schedule a retry even if IP is missing, in case it gets set later?
-            // scheduleReconnect()
-            return
-        }
-
-        val serverUrl = "ws://$serverIp:$SERVER_PORT"
-        println("WebSocket: Attempting to connect to $serverUrl")
-        ClipboardState.updateStatus(ConnectionStatus.CONNECTING) // Update state
+        val serverUrl = config.toWebSocketUrl()
+        Log.i(TAG, "Connecting to $serverUrl")
+        ClipboardState.updateStatus(ConnectionStatus.CONNECTING)
 
         val request = Request.Builder().url(serverUrl).build()
-        // OkHttp initiates connection attempt asynchronously
-        okHttpClient.newWebSocket(request, webSocketListener)
+        webSocket = okHttpClient.newWebSocket(request, webSocketListener)
     }
 
-    // --- Reconnection Logic ---
-
-    /**
-     * Schedules a reconnection attempt after a delay.
-     * Ensures only one reconnection attempt is scheduled at a time.
-     */
     private fun scheduleReconnect() {
-        // Only schedule if a reconnect isn't already in progress/scheduled
+        if (isServiceDestroyed) return
         if (reconnectionJob?.isActive == true) {
-            println("WebSocket: Reconnect already scheduled.")
+            Log.d(TAG, "Reconnect already scheduled")
             return
         }
-        // Don't try to reconnect if IP is missing
-        if (ClipboardState.serverIp.value.isNullOrEmpty()) {
-            println("WebSocket: Cannot schedule reconnect, IP address is missing.")
-            ClipboardState.updateStatus(ConnectionStatus.ERROR)
+        val config = ConnectionConfig.parse(ClipboardState.serverAddress.value)
+        if (config == null) {
+            Log.w(TAG, "Cannot schedule reconnect, server address is missing or invalid")
+            ClipboardState.updateStatus(ConnectionStatus.ERROR, "Server address is missing")
             return
         }
 
         reconnectionJob = serviceScope.launch {
             try {
-                println("WebSocket: Scheduling reconnect in ${RECONNECT_DELAY_MS / 1000} seconds...")
-                ClipboardState.updateStatus(ConnectionStatus.CONNECTING) // Show "connecting" during wait
-                delay(RECONNECT_DELAY_MS) // Wait
-                println("WebSocket: Reconnect delay finished, attempting connection...")
-                connectWebSocket() // Try connecting again
-            } catch (e: CancellationException) {
-                println("WebSocket: Reconnection cancelled.")
-                // Expected if service stops or a new connection is manually requested
+                Log.i(TAG, "Scheduling reconnect in ${RECONNECT_DELAY_MS / 1000}s")
+                delay(RECONNECT_DELAY_MS)
+                if (!isServiceDestroyed) {
+                    connectWebSocket(config)
+                }
+            } catch (_: CancellationException) {
+                Log.d(TAG, "Reconnection cancelled")
             } catch (e: Exception) {
-                println("WebSocket: Error during reconnection scheduling: ${e.message}")
-                ClipboardState.updateStatus(ConnectionStatus.ERROR)
-                // Optionally schedule another retry here? Be careful of loops.
+                Log.e(TAG, "Error during reconnection: ${e.message}", e)
+                ClipboardState.updateStatus(ConnectionStatus.ERROR, e.message)
             }
         }
     }
 
-
-    // --- Notification Helpers --- (createNotificationChannel, createNotification remain the same)
     private fun createNotificationChannel() {
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) { // O = API 26
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
             val serviceChannel = NotificationChannel(
                 channelId,
-                "Clipboard Sync Service Channel",
-                NotificationManager.IMPORTANCE_LOW // Use LOW to avoid sound/vibration by default
+                "Clipboard Sync Service",
+                NotificationManager.IMPORTANCE_LOW
             ).apply {
-                description = "Channel for ShowerToys background sync service" // Add description
+                description = "Background sync channel for android-companion"
             }
-
             val manager = getSystemService(NotificationManager::class.java)
             manager.createNotificationChannel(serviceChannel)
         }
@@ -276,54 +243,21 @@ class ClipboardSyncService : Service() {
         }
         val pendingIntent = PendingIntent.getActivity(this, 0, notificationIntent, pendingIntentFlags)
 
-
         return NotificationCompat.Builder(this, channelId)
-            .setContentTitle("ShowerToys Sync Active")
-            .setContentText("Clipboard sync from PC is active.")
-            .setSmallIcon(R.drawable.ic_launcher_foreground) // Ensure this drawable exists
+            .setContentTitle("android-companion Sync Active")
+            .setContentText("Clipboard sync with Windows Companion is running.")
+            .setSmallIcon(R.drawable.ic_launcher_foreground)
             .setContentIntent(pendingIntent)
             .setOngoing(true)
-            .setSilent(true) // Make notification less intrusive if desired
+            .setSilent(true)
             .build()
     }
 
-
-    // --- Companion Object --- (Constants for Intent Actions/Extras)
     companion object {
-        const val ACTION_CONNECT = "com.example.towertoyscompanion.CONNECT"
-        const val EXTRA_IP_ADDRESS = "com.example.towertoyscompanion.IP_ADDRESS"
-        private const val SERVER_PORT = 8081 // WebSocket Port
+        private const val TAG = "ClipboardSyncService"
+        const val ACTION_CONNECT = "com.kevingeorge.androidcompanion.CONNECT"
+        const val EXTRA_SERVER_ADDRESS = "com.kevingeorge.androidcompanion.SERVER_ADDRESS"
+        const val EXTRA_IP_ADDRESS = "com.kevingeorge.androidcompanion.IP_ADDRESS"
+        private const val RECONNECT_DELAY_MS = 5000L
     }
 }
-
-// --- Add ConnectionStatus enum and ClipboardState object (usually in a separate file) ---
-// If not already defined elsewhere (e.g., ClipboardState.kt)
-
-/*
-import kotlinx.coroutines.flow.MutableStateFlow
-import kotlinx.coroutines.flow.asStateFlow
-
-enum class ConnectionStatus {
-    DISCONNECTED,
-    CONNECTING,
-    CONNECTED,
-    ERROR
-}
-
-// Simple singleton object to hold shared state (replace with ViewModel/DI later for robustness)
-object ClipboardState {
-    private val _serverIp = MutableStateFlow<String?>(null)
-    val serverIp = _serverIp.asStateFlow()
-
-    private val _status = MutableStateFlow(ConnectionStatus.DISCONNECTED)
-    val status = _status.asStateFlow()
-
-    fun updateServerIp(ip: String?) {
-        _serverIp.value = ip
-    }
-
-    fun updateStatus(newStatus: ConnectionStatus) {
-        _status.value = newStatus
-    }
-}
-*/
