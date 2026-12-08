@@ -13,7 +13,7 @@ This roadmap organizes development into **4 minimal, high-impact phases** so `an
 | :--- | :--- | :--- | :--- |
 | **M1** | Phase 1 — Foundation & Stability | Reliable foreground service, flexible endpoint parsing, unit tests | ✅ Completed |
 | **M2** | Phase 2 — Bidirectional Sync & Auto-Discovery | Typed JSON protocol, Android → PC push, zero-config mDNS | ✅ Completed |
-| **M3** | Phase 3 — Rich Sync, Files & Remote Control | File/image transfer, clip history, notifications & PC remote deck | 🚧 Planned |
+| **M3** | Phase 3 — Rich Sync, Files & Remote Control | File/image transfer, clip history, notifications & PC remote deck | ✅ Completed |
 | **M4** | Phase 4 — Security, Resilience & Architecture | PIN/TLS pairing, smart network recovery, `DataStore` & DI | 🚧 Planned |
 
 ---
@@ -38,15 +38,14 @@ This roadmap organizes development into **4 minimal, high-impact phases** so `an
 
 ---
 
-## Phase 3 — Rich Sync, Files & Remote Control (Planned)
+## Phase 3 — Rich Sync, Files & Remote Control (Completed)
 1. **Bidirectional File & Image Transfer**
-   - Accept shared files/images via `ACTION_SEND` / `ACTION_SEND_MULTIPLE` and stream them to `windows-companion` with progress notifications.
-   - Receive files pushed from Windows and save them to `Downloads/android-companion` using `MediaStore`.
+   - Implemented `FileTransferManager` + `ACTION_SEND` / `ACTION_SEND_MULTIPLE` (`*/*`) + in-app file picker with chunked WebSocket transfer (`file_meta`, `file_chunk`, `file_complete`), progress notifications, and `MediaStore` saving to `Downloads/android-companion`.
 2. **Clipboard History & Smart Actions**
-   - Maintain a local ring-buffer of recent synced/pushed clips with one-tap re-copy, re-send, and quick URL open actions (e.g., "Open on PC").
+   - Implemented `ClipboardHistoryBuffer` (25-item deduplicated ring buffer) and `HistoryTab` with one-tap Copy, Re-send to PC, and smart **Open on Phone** / **Open on PC** URL actions.
 3. **Notification Mirroring & PC Remote Deck**
-   - Optional `NotificationListenerService` (with per-app allowlist) to forward incoming Android notifications to Windows.
-   - Compose control deck for Play/Pause, Next/Previous track, Volume slider, and quick PC actions (Lock, Sleep, Open URL) powered by `CompanionMessage.MessageType.COMMAND`.
+   - Implemented `NotificationMirrorService` + `NotificationMirrorFilter` + searchable per-app allowlist in `MirrorTab`.
+   - Implemented `RemoteCommand` and `RemoteTab` control deck for Play/Pause, Next/Previous, Volume slider + Mute, Lock/Sleep PC, and Open URL on PC.
 
 ---
 

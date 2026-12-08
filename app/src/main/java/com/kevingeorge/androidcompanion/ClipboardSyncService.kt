@@ -8,6 +8,7 @@ import android.app.Service
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Intent
+import android.net.Uri
 import android.os.Build
 import android.os.IBinder
 import android.util.Log
@@ -43,6 +44,7 @@ class ClipboardSyncService : Service() {
 
     private lateinit var okHttpClient: OkHttpClient
     private lateinit var clipboardManager: ClipboardManager
+    private lateinit var fileTransferManager: FileTransferManager
 
     @Volatile
     private var webSocket: WebSocket? = null
@@ -89,6 +91,9 @@ class ClipboardSyncService : Service() {
 
             when (message.type) {
                 CompanionMessage.MessageType.CLIPBOARD -> applyIncomingClipboard(message.payload)
+                CompanionMessage.MessageType.FILE_META -> fileTransferManager.handleIncomingMeta(message.payload)
+                CompanionMessage.MessageType.FILE_CHUNK -> fileTransferManager.handleIncomingChunk(message.payload)
+                CompanionMessage.MessageType.FILE_COMPLETE -> fileTransferManager.handleIncomingComplete(message.payload)
                 CompanionMessage.MessageType.PING -> {
                     val pong = CompanionMessage(
                         type = CompanionMessage.MessageType.PONG,
@@ -185,6 +190,7 @@ class ClipboardSyncService : Service() {
 
         clipboardManager = ContextCompat.getSystemService(this, ClipboardManager::class.java)
             ?: throw IllegalStateException("ClipboardManager not available.")
+        fileTransferManager = FileTransferManager(this)
 
         Log.i(TAG, "Service created")
     }
@@ -219,6 +225,36 @@ class ClipboardSyncService : Service() {
                 }
             }
 
+            ACTION_SEND_FILES -> {
+                @Suppress("DEPRECATION")
+                val uris = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                    intent.getParcelableArrayListExtra(EXTRA_FILE_URIS, Uri::class.java)
+                } else {
+                    intent.getParcelableArrayListExtra(EXTRA_FILE_URIS)
+                }
+                if (!uris.isNullOrEmpty()) {
+                    serviceScope.launch {
+                        uris.forEach { uri ->
+                            fileTransferManager.sendFile(uri, webSocket, deviceId)
+                        }
+                    }
+                }
+            }
+
+            ACTION_SEND_COMMAND -> {
+                val commandJson = intent.getStringExtra(EXTRA_COMMAND_JSON)
+                if (!commandJson.isNullOrEmpty()) {
+                    sendTypedMessage(CompanionMessage.MessageType.COMMAND, commandJson)
+                }
+            }
+
+            ACTION_SEND_NOTIFICATION -> {
+                val notifJson = intent.getStringExtra(EXTRA_NOTIFICATION_JSON)
+                if (!notifJson.isNullOrEmpty()) {
+                    sendTypedMessage(CompanionMessage.MessageType.NOTIFICATION, notifJson)
+                }
+            }
+
             else -> {
                 if (webSocket == null) {
                     val stored = ConnectionConfig.parse(ClipboardState.serverAddress.value)
@@ -240,6 +276,7 @@ class ClipboardSyncService : Service() {
         pendingOutgoingText = null
         Log.i(TAG, "Service destroying")
         reconnectionJob?.cancel()
+        fileTransferManager.closeAllSessions()
         val socketToClose = webSocket
         webSocket = null
         socketToClose?.close(1000, "Service shutting down")
@@ -297,6 +334,19 @@ class ClipboardSyncService : Service() {
         }
     }
 
+    private fun sendTypedMessage(type: CompanionMessage.MessageType, payload: String): Boolean {
+        val activeSocket = webSocket
+        if (activeSocket == null || ClipboardState.connectionStatus.value != ConnectionStatus.CONNECTED) {
+            return false
+        }
+        val envelope = CompanionMessage(
+            type = type,
+            payload = payload,
+            deviceId = deviceId
+        )
+        return activeSocket.send(envelope.toJson())
+    }
+
     private fun createNotificationChannel() {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
             val serviceChannel = NotificationChannel(
@@ -334,9 +384,15 @@ class ClipboardSyncService : Service() {
         private const val TAG = "ClipboardSyncService"
         const val ACTION_CONNECT = "com.kevingeorge.androidcompanion.CONNECT"
         const val ACTION_SEND_TEXT = "com.kevingeorge.androidcompanion.SEND_TEXT"
+        const val ACTION_SEND_FILES = "com.kevingeorge.androidcompanion.SEND_FILES"
+        const val ACTION_SEND_COMMAND = "com.kevingeorge.androidcompanion.SEND_COMMAND"
+        const val ACTION_SEND_NOTIFICATION = "com.kevingeorge.androidcompanion.SEND_NOTIFICATION"
         const val EXTRA_SERVER_ADDRESS = "com.kevingeorge.androidcompanion.SERVER_ADDRESS"
         const val EXTRA_IP_ADDRESS = "com.kevingeorge.androidcompanion.IP_ADDRESS"
         const val EXTRA_TEXT = "com.kevingeorge.androidcompanion.TEXT"
+        const val EXTRA_FILE_URIS = "com.kevingeorge.androidcompanion.FILE_URIS"
+        const val EXTRA_COMMAND_JSON = "com.kevingeorge.androidcompanion.COMMAND_JSON"
+        const val EXTRA_NOTIFICATION_JSON = "com.kevingeorge.androidcompanion.NOTIFICATION_JSON"
         private const val RECONNECT_DELAY_MS = 5000L
     }
 }

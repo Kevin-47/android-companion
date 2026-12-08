@@ -1,4 +1,5 @@
 <resources>
     <string name="app_name">android-companion</string>
     <string name="tile_send_clipboard">Send to PC</string>
+    <string name="notification_mirror_service_label">android-companion Notification Mirror</string>
 </resources>

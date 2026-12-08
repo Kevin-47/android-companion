@@ -31,7 +31,10 @@
 | **Flexible Pairing** | Pair via QR code scan (ZXing), manual `IP:PORT` / URL entry (`ws://`, `wss://`, JSON QR payloads), or mDNS discovery. |
 | **PC → Android Sync** | `ClipboardSyncService` foreground service listens over WebSocket and safely updates the Android `ClipboardManager` on the main thread. |
 | **Android → PC Push** | Push text via **Send Clipboard to PC**, **Auto-push clipboard on open**, **Quick Settings Tile** (`ClipboardTileService`), or Android's **Share Sheet** (`text/plain`). |
-| **Typed JSON Protocol** | `CompanionMessage` JSON envelope (`type`, `payload`, `timestamp`, `deviceId`) with automatic fallback for legacy plain-text frames. |
+| **Bidirectional File Transfer** | Share files/images via Share Sheet (`ACTION_SEND` / `ACTION_SEND_MULTIPLE`) or in-app picker (`FileTransferManager`), and receive PC files into `Downloads/android-companion`. |
+| **Clipboard History & Smart Actions** | Local ring-buffer (`ClipboardHistoryBuffer`, up to 25 items) with one-tap copy, re-send, and smart **Open on Phone** / **Open on PC** URL actions. |
+| **Notification Mirroring & PC Remote** | `NotificationMirrorService` with searchable per-app allowlist, plus a Compose remote deck (Media, Volume, Lock/Sleep, Open URL) over `MessageType.COMMAND`. |
+| **Typed JSON Protocol** | `CompanionMessage` JSON envelope (`clipboard`, `file_meta`, `file_chunk`, `file_complete`, `notification`, `command`, `ping/pong`, `device_info`) with plain-text fallback. |
 
 ---
 
@@ -42,21 +45,23 @@
 ```mermaid
 flowchart LR
     subgraph Entry["UI & System Entry Points"]
-        UI["MainActivity (Compose UI)\n+ ZXing QR Scanner"]
+        UI["MainActivity + CompanionTabs\n(Sync / History / Remote / Mirror)"]
         VM["MainViewModel"]
         Tile["ClipboardTileService\n(Quick Settings Tile)"]
-        Share["Android Share Sheet\n(ACTION_SEND text/plain)"]
+        Share["Android Share Sheet\n(ACTION_SEND / SEND_MULTIPLE)"]
+        Mirror["NotificationMirrorService\n(NotificationListenerService)"]
     end
 
     subgraph Core["State, Config & Discovery"]
-        State["ClipboardState\n(MutableStateFlow)"]
+        State["ClipboardState\n(StateFlows + History + Transfers)"]
         Config["ConnectionConfig\n(URL / JSON / IP Parser)"]
-        Proto["CompanionMessage\n(Typed JSON Envelope)"]
+        Proto["CompanionMessage\n+ RemoteCommand / Payloads"]
         NSD["NsdDiscoveryManager\n(mDNS _windows-companion._tcp.)"]
     end
 
-    subgraph Service["Background Sync"]
+    subgraph Service["Background Sync & Transfer"]
         FG["ClipboardSyncService\n(Foreground Service + OkHttp WS)"]
+        Files["FileTransferManager\n(Chunked WS + MediaStore)"]
         Clip["Android ClipboardManager"]
     end
 
@@ -69,9 +74,11 @@ flowchart LR
     NSD --> State
     Tile --> FG
     Share --> FG
+    Mirror --> FG
     UI --> FG
     FG <--> State
     FG <--> Proto
+    FG <--> Files
     FG <--> Clip
     FG <-->|"WebSocket (LAN)"| PC
 ```
@@ -80,16 +87,24 @@ flowchart LR
 
 ```text
 app/src/main/java/com/kevingeorge/androidcompanion/
-├── MainActivity.kt           # Jetpack Compose UI, QR scanner launcher, Share Sheet handler
-├── MainViewModel.kt          # Exposes ClipboardState flows to Compose UI
-├── ClipboardState.kt         # Shared reactive StateFlows & DiscoveredDevice model
-├── ClipboardSyncService.kt   # Foreground WebSocket service & Android ClipboardManager bridge
-├── ClipboardTileService.kt   # Quick Settings tile for one-tap clipboard push
-├── NsdDiscoveryManager.kt    # Android NSD (mDNS) discovery with MulticastLock
-├── CompanionMessage.kt       # Typed JSON protocol (clipboard, ping/pong, command, device_info)
-├── ConnectionConfig.kt       # Flexible endpoint parser (ws/wss/http/host:port/JSON QR)
-├── ConnectionStatus.kt       # DISCONNECTED, CONNECTING, CONNECTED, ERROR
-└── ui/theme/                 # Material 3 color, typography, and theme definitions
+├── MainActivity.kt               # NavigationBar host, QR scanner, Share Sheet & file picker
+├── CompanionTabs.kt              # History, Remote Control, Mirroring, and Transfers UI
+├── MainViewModel.kt              # Exposes ClipboardState flows to Compose UI
+├── ClipboardState.kt             # Reactive StateFlows for sync, history, transfers & mirror prefs
+├── ClipboardHistory.kt           # Bounded ring-buffer (25 items) & URL extraction helpers
+├── ClipboardSyncService.kt       # Foreground WebSocket service & Android ClipboardManager bridge
+├── FileTransferManager.kt        # Chunked WebSocket file upload/download & MediaStore saving
+├── NotificationMirrorService.kt  # NotificationListenerService forwarding alerts to PC
+├── NotificationMirrorFilter.kt   # Pure-JVM allowlist and ongoing/summary filter rules
+├── ClipboardTileService.kt       # Quick Settings tile for one-tap clipboard push
+├── NsdDiscoveryManager.kt        # Android NSD (mDNS) discovery with MulticastLock
+├── CompanionMessage.kt           # Typed JSON envelope with legacy plain-text fallback
+├── RemoteCommand.kt              # Structured PC remote control actions (media, volume, power, URL)
+├── ProtocolPayloads.kt           # FileMeta, FileChunk, FileComplete, and Notification payloads
+├── JsonCodec.kt                  # Lightweight pure-JVM JSON helper
+├── ConnectionConfig.kt           # Flexible endpoint parser (ws/wss/http/host:port/JSON QR)
+├── ConnectionStatus.kt           # DISCONNECTED, CONNECTING, CONNECTED, ERROR
+└── ui/theme/                     # Material 3 color, typography, and theme definitions
 ```
 
 ---
@@ -102,7 +117,7 @@ Development is organized into **4 minimal, high-impact phases** so `android-comp
 | :--- | :--- | :--- | :--- |
 | **M1** | **Phase 1 — Foundation & Stability** | Namespace setup, main-thread clipboard safety, disconnect fix, `ConnectionConfig` parser & unit tests | ✅ Completed |
 | **M2** | **Phase 2 — Bidirectional Sync & Discovery** | `CompanionMessage` JSON protocol, Share Sheet, Quick Settings Tile, mDNS (`NsdDiscoveryManager`) | ✅ Completed |
-| **M3** | **Phase 3 — Rich Sync, Files & Remote Control** | File/image transfer, clipboard history & smart URL actions, notification mirroring & PC remote deck | 🚧 Planned |
+| **M3** | **Phase 3 — Rich Sync, Files & Remote Control** | File/image transfer, clipboard history & smart URL actions, notification mirroring & PC remote deck | ✅ Completed |
 | **M4** | **Phase 4 — Security, Resilience & Architecture** | PIN/token pairing + `wss://` TLS pinning, `NetworkCallback` smart reconnect, `DataStore` & DI | 🚧 Planned |
 
 <details>
@@ -118,7 +133,7 @@ Development is organized into **4 minimal, high-impact phases** so `android-comp
 - Added Android **Share Sheet** (`ACTION_SEND`), **Quick Settings Tile** (`ClipboardTileService`), and **Auto-push on open**.
 - Added zero-config LAN discovery via `NsdDiscoveryManager` (`_windows-companion._tcp.`).
 
-### Phase 3 — Rich Sync, Files & Remote Control 🚧
+### Phase 3 — Rich Sync, Files & Remote Control ✅
 - **Bidirectional File & Image Transfer:** Share files/images from Android (`ACTION_SEND` / `ACTION_SEND_MULTIPLE`) and save incoming PC files to `Downloads/android-companion` via `MediaStore`.
 - **Clipboard History & Smart Actions:** Local ring-buffer of recent clips with one-tap copy, re-send, and quick URL open actions.
 - **Notification Mirroring & PC Remote Deck:** Optional `NotificationListenerService` (per-app allowlist) plus a Compose remote control deck (Play/Pause, Next/Prev, Volume, Lock/Sleep) built on `MessageType.COMMAND`.

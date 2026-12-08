@@ -1,12 +1,15 @@
 package com.kevingeorge.androidcompanion
 
 import android.Manifest
+import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.net.Uri
 import android.os.Build
 import android.os.Bundle
+import android.provider.Settings
 import android.util.Log
 import android.widget.Toast
 import androidx.activity.ComponentActivity
@@ -16,6 +19,7 @@ import androidx.activity.result.contract.ActivityResultContracts
 import androidx.activity.viewModels
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -32,8 +36,11 @@ import androidx.compose.material3.Card
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.NavigationBar
+import androidx.compose.material3.NavigationBarItem
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
@@ -41,6 +48,7 @@ import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
@@ -50,6 +58,7 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.core.app.NotificationManagerCompat
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.journeyapps.barcodescanner.ScanContract
@@ -66,6 +75,15 @@ class MainActivity : ComponentActivity() {
     private val viewModel: MainViewModel by viewModels()
     private lateinit var nsdDiscoveryManager: NsdDiscoveryManager
     private var pendingTilePush = false
+    private val hasNotificationAccessState = mutableStateOf(false)
+
+    private val pickFilesLauncher =
+        registerForActivityResult(ActivityResultContracts.OpenMultipleDocuments()) { uris ->
+            if (uris.isNotEmpty()) {
+                sendFilesToService(uris)
+                showToast("Sending ${uris.size} file(s) to Windows")
+            }
+        }
 
     private val requestPermissionLauncher =
         registerForActivityResult(ActivityResultContracts.RequestPermission()) { isGranted ->
@@ -104,6 +122,9 @@ class MainActivity : ComponentActivity() {
         val storedAddress = getStoredAddress()
         viewModel.updateServerAddress(storedAddress.ifEmpty { null })
         viewModel.updateAutoPushOnFocus(getAutoPushPref())
+        viewModel.updateNotificationMirrorEnabled(getNotificationMirrorPref())
+        viewModel.updateMirroredAppPackages(getMirroredAppsPref())
+        hasNotificationAccessState.value = isNotificationListenerEnabled()
 
         handleIncomingIntent(intent)
 
@@ -116,6 +137,13 @@ class MainActivity : ComponentActivity() {
             val autoPushOnFocus by viewModel.autoPushOnFocus.collectAsStateWithLifecycle()
             val discoveredDevices by viewModel.discoveredDevices.collectAsStateWithLifecycle()
             val isDiscovering by viewModel.isDiscovering.collectAsStateWithLifecycle()
+            val clipboardHistory by viewModel.clipboardHistory.collectAsStateWithLifecycle()
+            val transfers by viewModel.transfers.collectAsStateWithLifecycle()
+            val mirrorEnabled by viewModel.notificationMirrorEnabled.collectAsStateWithLifecycle()
+            val mirroredPackages by viewModel.mirroredAppPackages.collectAsStateWithLifecycle()
+            val hasNotificationAccess by hasNotificationAccessState
+            val installedApps = remember { loadInstalledApps() }
+            var selectedTab by remember { mutableIntStateOf(0) }
             var showManualDialog by remember { mutableStateOf(false) }
 
             LaunchedEffect(Unit) {
@@ -128,64 +156,147 @@ class MainActivity : ComponentActivity() {
             }
 
             AndroidCompanionTheme {
-                Surface(
-                    modifier = Modifier.fillMaxSize(),
-                    color = MaterialTheme.colorScheme.background
-                ) {
-                    MainScreen(
-                        connectionStatus = connectionStatus,
-                        serverAddress = serverAddress,
-                        lastError = lastError,
-                        lastSyncedText = lastSyncedText,
-                        lastPushedText = lastPushedText,
-                        autoPushOnFocus = autoPushOnFocus,
-                        discoveredDevices = discoveredDevices,
-                        isDiscovering = isDiscovering,
-                        onScanClick = { launchQrScanner() },
-                        onManualEntryClick = { showManualDialog = true },
-                        onSendClipboardClick = { pushCurrentClipboardToPc(showFeedback = true) },
-                        onAutoPushToggle = { enabled ->
-                            viewModel.updateAutoPushOnFocus(enabled)
-                            saveAutoPushPref(enabled)
-                        },
-                        onToggleDiscoveryClick = {
-                            if (isDiscovering) {
-                                nsdDiscoveryManager.stopDiscovery()
-                            } else {
-                                nsdDiscoveryManager.startDiscovery()
-                            }
-                        },
-                        onDiscoveredDeviceClick = { device ->
-                            nsdDiscoveryManager.stopDiscovery()
-                            applyAndConnectAddress(device.displayAddress)
-                        },
-                        onToggleServiceClick = {
-                            val isRunning = connectionStatus == ConnectionStatus.CONNECTED ||
-                                connectionStatus == ConnectionStatus.CONNECTING
-                            if (isRunning) {
-                                stopSyncService()
-                            } else {
-                                serverAddress?.let { address ->
-                                    checkPermissionAndStartOrReconnectService(address)
-                                } ?: showToast("Scan PC QR code or enter address first")
+                Scaffold(
+                    bottomBar = {
+                        NavigationBar {
+                            val tabs = listOf("Sync", "History", "Remote", "Mirror")
+                            tabs.forEachIndexed { index, label ->
+                                NavigationBarItem(
+                                    selected = selectedTab == index,
+                                    onClick = { selectedTab = index },
+                                    icon = {
+                                        val badge = when (index) {
+                                            1 -> if (clipboardHistory.isNotEmpty()) "${clipboardHistory.size}" else "H"
+                                            2 -> "R"
+                                            3 -> "M"
+                                            else -> "S"
+                                        }
+                                        Text(badge, style = MaterialTheme.typography.labelLarge)
+                                    },
+                                    label = { Text(label) }
+                                )
                             }
                         }
-                    )
-
-                    if (showManualDialog) {
-                        ManualAddressDialog(
-                            initialValue = serverAddress.orEmpty(),
-                            onDismiss = { showManualDialog = false },
-                            onConfirm = { input ->
-                                val parsed = ConnectionConfig.parse(input)
-                                if (parsed != null) {
-                                    showManualDialog = false
-                                    applyAndConnectAddress(parsed.displayAddress())
-                                } else {
-                                    showToast("Enter a valid IP or host:port (e.g. 192.168.1.5:8081)")
-                                }
+                    }
+                ) { innerPadding ->
+                    Surface(
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .padding(innerPadding),
+                        color = MaterialTheme.colorScheme.background
+                    ) {
+                        Box(modifier = Modifier.fillMaxSize()) {
+                            when (selectedTab) {
+                                0 -> MainScreen(
+                                    connectionStatus = connectionStatus,
+                                    serverAddress = serverAddress,
+                                    lastError = lastError,
+                                    lastSyncedText = lastSyncedText,
+                                    lastPushedText = lastPushedText,
+                                    autoPushOnFocus = autoPushOnFocus,
+                                    discoveredDevices = discoveredDevices,
+                                    isDiscovering = isDiscovering,
+                                    transfers = transfers,
+                                    onScanClick = { launchQrScanner() },
+                                    onManualEntryClick = { showManualDialog = true },
+                                    onSendClipboardClick = { pushCurrentClipboardToPc(showFeedback = true) },
+                                    onSendFilesClick = { pickFilesLauncher.launch(arrayOf("*/*")) },
+                                    onClearCompletedTransfers = { viewModel.clearCompletedTransfers() },
+                                    onAutoPushToggle = { enabled ->
+                                        viewModel.updateAutoPushOnFocus(enabled)
+                                        saveAutoPushPref(enabled)
+                                    },
+                                    onToggleDiscoveryClick = {
+                                        if (isDiscovering) {
+                                            nsdDiscoveryManager.stopDiscovery()
+                                        } else {
+                                            nsdDiscoveryManager.startDiscovery()
+                                        }
+                                    },
+                                    onDiscoveredDeviceClick = { device ->
+                                        nsdDiscoveryManager.stopDiscovery()
+                                        applyAndConnectAddress(device.displayAddress)
+                                    },
+                                    onToggleServiceClick = {
+                                        val isRunning = connectionStatus == ConnectionStatus.CONNECTED ||
+                                            connectionStatus == ConnectionStatus.CONNECTING
+                                        if (isRunning) {
+                                            stopSyncService()
+                                        } else {
+                                            serverAddress?.let { address ->
+                                                checkPermissionAndStartOrReconnectService(address)
+                                            } ?: showToast("Scan PC QR code or enter address first")
+                                        }
+                                    }
+                                )
+                                1 -> HistoryTab(
+                                    history = clipboardHistory,
+                                    isConnected = connectionStatus == ConnectionStatus.CONNECTED,
+                                    onCopyClick = { text -> copyToPhoneClipboard(text) },
+                                    onResendClick = { text ->
+                                        sendTextToService(text)
+                                        showToast("Sent to PC")
+                                    },
+                                    onOpenUrlOnPhone = { url -> openUrlOnPhone(url) },
+                                    onOpenUrlOnPc = { url ->
+                                        sendCommandToPc(
+                                            RemoteCommand(RemoteCommand.CommandAction.OPEN_URL, url)
+                                        )
+                                        showToast("Opening URL on PC")
+                                    },
+                                    onClearHistory = { viewModel.clearClipboardHistory() }
+                                )
+                                2 -> RemoteTab(
+                                    isConnected = connectionStatus == ConnectionStatus.CONNECTED,
+                                    onSendCommand = { cmd ->
+                                        sendCommandToPc(cmd)
+                                        if (cmd.action == RemoteCommand.CommandAction.OPEN_URL) {
+                                            showToast("Sent URL to PC")
+                                        }
+                                    }
+                                )
+                                3 -> MirrorTab(
+                                    hasNotificationAccess = hasNotificationAccess,
+                                    mirrorEnabled = mirrorEnabled,
+                                    allowedPackages = mirroredPackages,
+                                    installedApps = installedApps,
+                                    onOpenNotificationAccessSettings = {
+                                        startActivity(Intent(Settings.ACTION_NOTIFICATION_LISTENER_SETTINGS))
+                                    },
+                                    onMirrorToggle = { enabled ->
+                                        viewModel.updateNotificationMirrorEnabled(enabled)
+                                        saveNotificationMirrorPref(enabled)
+                                    },
+                                    onToggleAppPackage = { pkg ->
+                                        val updated = mirroredPackages.toMutableSet().apply {
+                                            if (!add(pkg)) remove(pkg)
+                                        }
+                                        viewModel.updateMirroredAppPackages(updated)
+                                        saveMirroredAppsPref(updated)
+                                    },
+                                    onClearAllowlist = {
+                                        viewModel.updateMirroredAppPackages(emptySet())
+                                        saveMirroredAppsPref(emptySet())
+                                    }
+                                )
                             }
-                        )
+                        }
+
+                        if (showManualDialog) {
+                            ManualAddressDialog(
+                                initialValue = serverAddress.orEmpty(),
+                                onDismiss = { showManualDialog = false },
+                                onConfirm = { input ->
+                                    val parsed = ConnectionConfig.parse(input)
+                                    if (parsed != null) {
+                                        showManualDialog = false
+                                        applyAndConnectAddress(parsed.displayAddress())
+                                    } else {
+                                        showToast("Enter a valid IP or host:port (e.g. 192.168.1.5:8081)")
+                                    }
+                                }
+                            )
+                        }
                     }
                 }
             }
@@ -196,6 +307,11 @@ class MainActivity : ComponentActivity() {
         super.onNewIntent(intent)
         setIntent(intent)
         handleIncomingIntent(intent)
+    }
+
+    override fun onResume() {
+        super.onResume()
+        hasNotificationAccessState.value = isNotificationListenerEnabled()
     }
 
     override fun onWindowFocusChanged(hasFocus: Boolean) {
@@ -221,12 +337,33 @@ class MainActivity : ComponentActivity() {
         if (intent == null) return
         when (intent.action) {
             Intent.ACTION_SEND -> {
-                if (intent.type == "text/plain") {
+                @Suppress("DEPRECATION")
+                val streamUri = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                    intent.getParcelableExtra(Intent.EXTRA_STREAM, Uri::class.java)
+                } else {
+                    intent.getParcelableExtra(Intent.EXTRA_STREAM)
+                }
+                if (streamUri != null) {
+                    sendFilesToService(listOf(streamUri))
+                    showToast("Sending shared file to Windows")
+                } else if (intent.type == "text/plain") {
                     val sharedText = intent.getStringExtra(Intent.EXTRA_TEXT)
                     if (!sharedText.isNullOrEmpty()) {
                         sendTextToService(sharedText)
                         showToast("Sent shared text to Windows")
                     }
+                }
+            }
+            Intent.ACTION_SEND_MULTIPLE -> {
+                @Suppress("DEPRECATION")
+                val streamUris = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                    intent.getParcelableArrayListExtra(Intent.EXTRA_STREAM, Uri::class.java)
+                } else {
+                    intent.getParcelableArrayListExtra(Intent.EXTRA_STREAM)
+                }
+                if (!streamUris.isNullOrEmpty()) {
+                    sendFilesToService(streamUris)
+                    showToast("Sending ${streamUris.size} shared files to Windows")
                 }
             }
             ACTION_PUSH_CLIPBOARD_FROM_TILE -> {
@@ -266,10 +403,44 @@ class MainActivity : ComponentActivity() {
             action = ClipboardSyncService.ACTION_SEND_TEXT
             putExtra(ClipboardSyncService.EXTRA_TEXT, text)
         }
+        startCompanionService(serviceIntent)
+    }
+
+    private fun sendFilesToService(uris: List<Uri>) {
+        val serviceIntent = Intent(this, ClipboardSyncService::class.java).apply {
+            action = ClipboardSyncService.ACTION_SEND_FILES
+            putParcelableArrayListExtra(ClipboardSyncService.EXTRA_FILE_URIS, ArrayList(uris))
+        }
+        startCompanionService(serviceIntent)
+    }
+
+    private fun sendCommandToPc(command: RemoteCommand) {
+        val serviceIntent = Intent(this, ClipboardSyncService::class.java).apply {
+            action = ClipboardSyncService.ACTION_SEND_COMMAND
+            putExtra(ClipboardSyncService.EXTRA_COMMAND_JSON, command.toJson())
+        }
+        startCompanionService(serviceIntent)
+    }
+
+    private fun startCompanionService(serviceIntent: Intent) {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
             startForegroundService(serviceIntent)
         } else {
             startService(serviceIntent)
+        }
+    }
+
+    private fun copyToPhoneClipboard(text: String) {
+        val clipboardManager = ContextCompat.getSystemService(this, ClipboardManager::class.java)
+        clipboardManager?.setPrimaryClip(ClipData.newPlainText("History Copy", text))
+        showToast("Copied to phone clipboard")
+    }
+
+    private fun openUrlOnPhone(url: String) {
+        try {
+            startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(url)))
+        } catch (e: Exception) {
+            showToast("Unable to open URL: ${e.message}")
         }
     }
 
@@ -283,9 +454,12 @@ class MainActivity : ComponentActivity() {
         autoPushOnFocus: Boolean,
         discoveredDevices: List<DiscoveredDevice>,
         isDiscovering: Boolean,
+        transfers: List<TransferProgress>,
         onScanClick: () -> Unit,
         onManualEntryClick: () -> Unit,
         onSendClipboardClick: () -> Unit,
+        onSendFilesClick: () -> Unit,
+        onClearCompletedTransfers: () -> Unit,
         onAutoPushToggle: (Boolean) -> Unit,
         onToggleDiscoveryClick: () -> Unit,
         onDiscoveredDeviceClick: (DiscoveredDevice) -> Unit,
@@ -389,6 +563,19 @@ class MainActivity : ComponentActivity() {
             ) {
                 Text("Send Clipboard to PC")
             }
+
+            OutlinedButton(
+                onClick = onSendFilesClick,
+                enabled = connectionStatus == ConnectionStatus.CONNECTED,
+                modifier = Modifier.fillMaxWidth(0.85f)
+            ) {
+                Text("Send Files / Images to PC")
+            }
+
+            TransfersCard(
+                transfers = transfers,
+                onClearCompleted = onClearCompletedTransfers
+            )
 
             Row(
                 modifier = Modifier
@@ -581,6 +768,56 @@ class MainActivity : ComponentActivity() {
         return sharedPref.getBoolean(KEY_AUTO_PUSH_ON_FOCUS, false)
     }
 
+    private fun saveNotificationMirrorPref(enabled: Boolean) {
+        getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)?.edit()?.apply {
+            putBoolean(KEY_NOTIFICATION_MIRROR_ENABLED, enabled)
+            apply()
+        }
+    }
+
+    private fun getNotificationMirrorPref(): Boolean {
+        val sharedPref = getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        return sharedPref.getBoolean(KEY_NOTIFICATION_MIRROR_ENABLED, false)
+    }
+
+    private fun saveMirroredAppsPref(packages: Set<String>) {
+        getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)?.edit()?.apply {
+            putStringSet(KEY_MIRRORED_APP_PACKAGES, packages)
+            apply()
+        }
+    }
+
+    private fun getMirroredAppsPref(): Set<String> {
+        val sharedPref = getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        return sharedPref.getStringSet(KEY_MIRRORED_APP_PACKAGES, emptySet())?.toSet() ?: emptySet()
+    }
+
+    private fun isNotificationListenerEnabled(): Boolean {
+        return packageName in NotificationManagerCompat.getEnabledListenerPackages(this)
+    }
+
+    private fun loadInstalledApps(): List<InstalledAppInfo> {
+        val launcherIntent = Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER)
+        val resolved = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            packageManager.queryIntentActivities(
+                launcherIntent,
+                PackageManager.ResolveInfoFlags.of(0L)
+            )
+        } else {
+            @Suppress("DEPRECATION")
+            packageManager.queryIntentActivities(launcherIntent, 0)
+        }
+        return resolved
+            .mapNotNull { info ->
+                val pkg = info.activityInfo?.packageName ?: return@mapNotNull null
+                if (pkg == packageName) return@mapNotNull null
+                val label = info.loadLabel(packageManager)?.toString()?.ifBlank { pkg } ?: pkg
+                InstalledAppInfo(packageName = pkg, label = label)
+            }
+            .distinctBy { it.packageName }
+            .sortedBy { it.label.lowercase() }
+    }
+
     private fun showToast(message: String) {
         Toast.makeText(this, message, Toast.LENGTH_SHORT).show()
     }
@@ -591,6 +828,8 @@ class MainActivity : ComponentActivity() {
         private const val KEY_SERVER_ADDRESS = "server_address"
         private const val LEGACY_KEY_SERVER_IP = "server_ip"
         private const val KEY_AUTO_PUSH_ON_FOCUS = "auto_push_on_focus"
+        private const val KEY_NOTIFICATION_MIRROR_ENABLED = "notification_mirror_enabled"
+        private const val KEY_MIRRORED_APP_PACKAGES = "mirrored_app_packages"
         const val ACTION_PUSH_CLIPBOARD_FROM_TILE = "com.kevingeorge.androidcompanion.PUSH_FROM_TILE"
     }
 }

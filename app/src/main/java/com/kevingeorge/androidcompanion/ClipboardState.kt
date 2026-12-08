@@ -20,7 +20,32 @@ data class DiscoveredDevice(
 }
 
 /**
- * Shared reactive state for connection status, server address, and recent sync metadata.
+ * Tracks an active or recent file transfer between Android and Windows.
+ * Author: kevingeorge
+ */
+data class TransferProgress(
+    val transferId: String,
+    val fileName: String,
+    val direction: Direction,
+    val bytesTransferred: Long,
+    val totalBytes: Long,
+    val status: Status,
+    val errorMessage: String? = null
+) {
+    enum class Direction { UPLOAD, DOWNLOAD }
+    enum class Status { IN_PROGRESS, COMPLETED, FAILED }
+
+    val progressFraction: Float
+        get() = if (totalBytes > 0L) {
+            (bytesTransferred.toFloat() / totalBytes.toFloat()).coerceIn(0f, 1f)
+        } else {
+            if (status == Status.COMPLETED) 1f else 0f
+        }
+}
+
+/**
+ * Shared reactive state for connection status, server address, clipboard history,
+ * file transfers, and notification mirroring settings.
  * Author: kevingeorge
  */
 object ClipboardState {
@@ -48,6 +73,18 @@ object ClipboardState {
     private val _isDiscovering = MutableStateFlow(false)
     val isDiscovering = _isDiscovering.asStateFlow()
 
+    private val _clipboardHistory = MutableStateFlow<List<ClipboardHistoryItem>>(emptyList())
+    val clipboardHistory = _clipboardHistory.asStateFlow()
+
+    private val _transfers = MutableStateFlow<List<TransferProgress>>(emptyList())
+    val transfers = _transfers.asStateFlow()
+
+    private val _notificationMirrorEnabled = MutableStateFlow(false)
+    val notificationMirrorEnabled = _notificationMirrorEnabled.asStateFlow()
+
+    private val _mirroredAppPackages = MutableStateFlow<Set<String>>(emptySet())
+    val mirroredAppPackages = _mirroredAppPackages.asStateFlow()
+
     fun updateStatus(status: ConnectionStatus, errorMessage: String? = null) {
         _connectionStatus.value = status
         _lastError.value = when (status) {
@@ -63,14 +100,58 @@ object ClipboardState {
 
     fun updateLastSyncedText(text: String?) {
         _lastSyncedText.value = text
+        if (!text.isNullOrBlank()) {
+            recordHistory(text, ClipboardHistoryItem.SyncDirection.FROM_PC)
+        }
     }
 
     fun updateLastPushedText(text: String?) {
         _lastPushedText.value = text
+        if (!text.isNullOrBlank()) {
+            recordHistory(text, ClipboardHistoryItem.SyncDirection.TO_PC)
+        }
+    }
+
+    private fun recordHistory(text: String, direction: ClipboardHistoryItem.SyncDirection) {
+        val now = System.currentTimeMillis()
+        val item = ClipboardHistoryItem(
+            id = "${direction.name}-$now-${text.hashCode()}",
+            text = text,
+            direction = direction,
+            timestamp = now
+        )
+        _clipboardHistory.value = ClipboardHistoryBuffer.add(_clipboardHistory.value, item)
+    }
+
+    fun clearClipboardHistory() {
+        _clipboardHistory.value = emptyList()
+    }
+
+    fun upsertTransfer(transfer: TransferProgress) {
+        val current = _transfers.value.toMutableList()
+        val index = current.indexOfFirst { it.transferId == transfer.transferId }
+        if (index >= 0) {
+            current[index] = transfer
+        } else {
+            current.add(0, transfer)
+        }
+        _transfers.value = current.take(10)
+    }
+
+    fun clearCompletedTransfers() {
+        _transfers.value = _transfers.value.filter { it.status == TransferProgress.Status.IN_PROGRESS }
     }
 
     fun updateAutoPushOnFocus(enabled: Boolean) {
         _autoPushOnFocus.value = enabled
+    }
+
+    fun updateNotificationMirrorEnabled(enabled: Boolean) {
+        _notificationMirrorEnabled.value = enabled
+    }
+
+    fun updateMirroredAppPackages(packages: Set<String>) {
+        _mirroredAppPackages.value = packages
     }
 
     fun setDiscovering(discovering: Boolean) {

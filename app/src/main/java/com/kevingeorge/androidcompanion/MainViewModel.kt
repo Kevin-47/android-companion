@@ -5,7 +5,8 @@ import kotlinx.coroutines.flow.StateFlow
 
 /**
  * ViewModel for MainActivity.
- * Exposes shared connection, clipboard sync, and mDNS discovery state from [ClipboardState].
+ * Exposes shared connection, clipboard sync, history, file transfer,
+ * notification mirroring, and mDNS discovery state from [ClipboardState].
  * Author: kevingeorge
  */
 class MainViewModel : ViewModel() {
@@ -18,6 +19,10 @@ class MainViewModel : ViewModel() {
     val autoPushOnFocus: StateFlow<Boolean> = ClipboardState.autoPushOnFocus
     val discoveredDevices: StateFlow<List<DiscoveredDevice>> = ClipboardState.discoveredDevices
     val isDiscovering: StateFlow<Boolean> = ClipboardState.isDiscovering
+    val clipboardHistory: StateFlow<List<ClipboardHistoryItem>> = ClipboardState.clipboardHistory
+    val transfers: StateFlow<List<TransferProgress>> = ClipboardState.transfers
+    val notificationMirrorEnabled: StateFlow<Boolean> = ClipboardState.notificationMirrorEnabled
+    val mirroredAppPackages: StateFlow<Set<String>> = ClipboardState.mirroredAppPackages
 
     fun updateServerAddress(address: String?) {
         ClipboardState.updateServerAddress(address)
@@ -25,5 +30,21 @@ class MainViewModel : ViewModel() {
 
     fun updateAutoPushOnFocus(enabled: Boolean) {
         ClipboardState.updateAutoPushOnFocus(enabled)
+    }
+
+    fun clearClipboardHistory() {
+        ClipboardState.clearClipboardHistory()
+    }
+
+    fun clearCompletedTransfers() {
+        ClipboardState.clearCompletedTransfers()
+    }
+
+    fun updateNotificationMirrorEnabled(enabled: Boolean) {
+        ClipboardState.updateNotificationMirrorEnabled(enabled)
+    }
+
+    fun updateMirroredAppPackages(packages: Set<String>) {
+        ClipboardState.updateMirroredAppPackages(packages)
     }
 }
