@@ -1,6 +1,7 @@
 package com.kevingeorge.androidcompanion
 
 import android.Manifest
+import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
@@ -13,6 +14,7 @@ import androidx.activity.compose.setContent
 import androidx.activity.result.ActivityResultLauncher
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.activity.viewModels
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
@@ -22,13 +24,18 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
+import androidx.compose.material3.Card
 import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
+import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
@@ -51,21 +58,21 @@ import com.kevingeorge.androidcompanion.ui.theme.AndroidCompanionTheme
 
 /**
  * Main entry point for android-companion.
+ * Handles QR/manual/mDNS pairing, Share Sheet text forwarding, and clipboard push.
  * Author: kevingeorge
  */
 class MainActivity : ComponentActivity() {
 
     private val viewModel: MainViewModel by viewModels()
+    private lateinit var nsdDiscoveryManager: NsdDiscoveryManager
+    private var pendingTilePush = false
 
     private val requestPermissionLauncher =
         registerForActivityResult(ActivityResultContracts.RequestPermission()) { isGranted ->
-            if (isGranted) {
-                Log.d(TAG, "Notification permission granted")
-            } else {
+            if (!isGranted) {
                 Log.w(TAG, "Notification permission denied; foreground notification will be hidden")
                 showToast("Notification permission denied. Sync will run without status notification.")
             }
-            // Start service regardless on Android 13+: foreground service still functions even if notification is hidden.
             viewModel.serverAddress.value?.let { address ->
                 startOrReconnectService(address)
             } ?: showToast("Server address not set. Scan QR code or enter address.")
@@ -75,16 +82,13 @@ class MainActivity : ComponentActivity() {
         registerForActivityResult(ScanContract()) { result ->
             val contents = result.contents
             if (contents == null) {
-                Log.d(TAG, "QR scan cancelled")
                 showToast("QR scan cancelled")
                 return@registerForActivityResult
             }
 
-            Log.d(TAG, "QR scan result: $contents")
             val parsed = ConnectionConfig.parse(contents)
             if (parsed != null) {
-                val address = parsed.displayAddress()
-                applyAndConnectAddress(address)
+                applyAndConnectAddress(parsed.displayAddress())
             } else {
                 val errorMsg = "Could not parse server address from QR code"
                 Log.w(TAG, "$errorMsg: $contents")
@@ -95,28 +99,30 @@ class MainActivity : ComponentActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        nsdDiscoveryManager = NsdDiscoveryManager(this)
 
         val storedAddress = getStoredAddress()
-        if (storedAddress.isNotEmpty()) {
-            viewModel.updateServerAddress(storedAddress)
-        } else {
-            viewModel.updateServerAddress(null)
-        }
+        viewModel.updateServerAddress(storedAddress.ifEmpty { null })
+        viewModel.updateAutoPushOnFocus(getAutoPushPref())
+
+        handleIncomingIntent(intent)
 
         setContent {
             val connectionStatus by viewModel.connectionStatus.collectAsStateWithLifecycle()
             val serverAddress by viewModel.serverAddress.collectAsStateWithLifecycle()
             val lastError by viewModel.lastError.collectAsStateWithLifecycle()
             val lastSyncedText by viewModel.lastSyncedText.collectAsStateWithLifecycle()
+            val lastPushedText by viewModel.lastPushedText.collectAsStateWithLifecycle()
+            val autoPushOnFocus by viewModel.autoPushOnFocus.collectAsStateWithLifecycle()
+            val discoveredDevices by viewModel.discoveredDevices.collectAsStateWithLifecycle()
+            val isDiscovering by viewModel.isDiscovering.collectAsStateWithLifecycle()
             var showManualDialog by remember { mutableStateOf(false) }
 
-            // Auto-connect only once on initial launch when a stored address exists.
             LaunchedEffect(Unit) {
                 val initialAddress = viewModel.serverAddress.value
                 if (!initialAddress.isNullOrEmpty() &&
                     viewModel.connectionStatus.value == ConnectionStatus.DISCONNECTED
                 ) {
-                    Log.d(TAG, "Initial auto-connect to $initialAddress")
                     checkPermissionAndStartOrReconnectService(initialAddress)
                 }
             }
@@ -131,8 +137,28 @@ class MainActivity : ComponentActivity() {
                         serverAddress = serverAddress,
                         lastError = lastError,
                         lastSyncedText = lastSyncedText,
+                        lastPushedText = lastPushedText,
+                        autoPushOnFocus = autoPushOnFocus,
+                        discoveredDevices = discoveredDevices,
+                        isDiscovering = isDiscovering,
                         onScanClick = { launchQrScanner() },
                         onManualEntryClick = { showManualDialog = true },
+                        onSendClipboardClick = { pushCurrentClipboardToPc(showFeedback = true) },
+                        onAutoPushToggle = { enabled ->
+                            viewModel.updateAutoPushOnFocus(enabled)
+                            saveAutoPushPref(enabled)
+                        },
+                        onToggleDiscoveryClick = {
+                            if (isDiscovering) {
+                                nsdDiscoveryManager.stopDiscovery()
+                            } else {
+                                nsdDiscoveryManager.startDiscovery()
+                            }
+                        },
+                        onDiscoveredDeviceClick = { device ->
+                            nsdDiscoveryManager.stopDiscovery()
+                            applyAndConnectAddress(device.displayAddress)
+                        },
                         onToggleServiceClick = {
                             val isRunning = connectionStatus == ConnectionStatus.CONNECTED ||
                                 connectionStatus == ConnectionStatus.CONNECTING
@@ -166,21 +192,111 @@ class MainActivity : ComponentActivity() {
         }
     }
 
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        handleIncomingIntent(intent)
+    }
+
+    override fun onWindowFocusChanged(hasFocus: Boolean) {
+        super.onWindowFocusChanged(hasFocus)
+        if (!hasFocus) return
+
+        if (pendingTilePush) {
+            pendingTilePush = false
+            pushCurrentClipboardToPc(showFeedback = true)
+        } else if (viewModel.autoPushOnFocus.value &&
+            viewModel.connectionStatus.value == ConnectionStatus.CONNECTED
+        ) {
+            pushCurrentClipboardToPc(showFeedback = false)
+        }
+    }
+
+    override fun onDestroy() {
+        nsdDiscoveryManager.stopDiscovery()
+        super.onDestroy()
+    }
+
+    private fun handleIncomingIntent(intent: Intent?) {
+        if (intent == null) return
+        when (intent.action) {
+            Intent.ACTION_SEND -> {
+                if (intent.type == "text/plain") {
+                    val sharedText = intent.getStringExtra(Intent.EXTRA_TEXT)
+                    if (!sharedText.isNullOrEmpty()) {
+                        sendTextToService(sharedText)
+                        showToast("Sent shared text to Windows")
+                    }
+                }
+            }
+            ACTION_PUSH_CLIPBOARD_FROM_TILE -> {
+                pendingTilePush = true
+            }
+        }
+    }
+
+    private fun pushCurrentClipboardToPc(showFeedback: Boolean) {
+        val clipboardManager = ContextCompat.getSystemService(this, ClipboardManager::class.java)
+        val clip = clipboardManager?.primaryClip
+        val text = if (clip != null && clip.itemCount > 0) {
+            clip.getItemAt(0)?.text?.toString()
+        } else {
+            null
+        }
+
+        if (text.isNullOrEmpty()) {
+            if (showFeedback) showToast("Clipboard is empty")
+            return
+        }
+
+        if (!showFeedback &&
+            (text == viewModel.lastSyncedText.value || text == viewModel.lastPushedText.value)
+        ) {
+            return
+        }
+
+        sendTextToService(text)
+        if (showFeedback) {
+            showToast("Clipboard sent to PC")
+        }
+    }
+
+    private fun sendTextToService(text: String) {
+        val serviceIntent = Intent(this, ClipboardSyncService::class.java).apply {
+            action = ClipboardSyncService.ACTION_SEND_TEXT
+            putExtra(ClipboardSyncService.EXTRA_TEXT, text)
+        }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            startForegroundService(serviceIntent)
+        } else {
+            startService(serviceIntent)
+        }
+    }
+
     @Composable
     fun MainScreen(
         connectionStatus: ConnectionStatus,
         serverAddress: String?,
         lastError: String?,
         lastSyncedText: String?,
+        lastPushedText: String?,
+        autoPushOnFocus: Boolean,
+        discoveredDevices: List<DiscoveredDevice>,
+        isDiscovering: Boolean,
         onScanClick: () -> Unit,
         onManualEntryClick: () -> Unit,
+        onSendClipboardClick: () -> Unit,
+        onAutoPushToggle: (Boolean) -> Unit,
+        onToggleDiscoveryClick: () -> Unit,
+        onDiscoveredDeviceClick: (DiscoveredDevice) -> Unit,
         onToggleServiceClick: () -> Unit
     ) {
         Column(
             modifier = Modifier
                 .fillMaxSize()
+                .verticalScroll(rememberScrollState())
                 .padding(24.dp),
-            verticalArrangement = Arrangement.spacedBy(16.dp, Alignment.CenterVertically),
+            verticalArrangement = Arrangement.spacedBy(12.dp, Alignment.CenterVertically),
             horizontalAlignment = Alignment.CenterHorizontally
         ) {
             Text("android-companion", style = MaterialTheme.typography.headlineLarge)
@@ -189,7 +305,6 @@ class MainActivity : ComponentActivity() {
                 style = MaterialTheme.typography.bodyMedium,
                 color = MaterialTheme.colorScheme.onSurfaceVariant
             )
-            Spacer(modifier = Modifier.height(16.dp))
 
             val (statusText, statusColor) = when (connectionStatus) {
                 ConnectionStatus.DISCONNECTED -> "Disconnected" to MaterialTheme.colorScheme.onSurfaceVariant
@@ -218,7 +333,7 @@ class MainActivity : ComponentActivity() {
 
             if (!lastSyncedText.isNullOrEmpty()) {
                 Text(
-                    text = "Last Synced: $lastSyncedText",
+                    text = "Received from PC: $lastSyncedText",
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                     maxLines = 2,
@@ -227,18 +342,29 @@ class MainActivity : ComponentActivity() {
                 )
             }
 
-            Spacer(modifier = Modifier.height(8.dp))
+            if (!lastPushedText.isNullOrEmpty()) {
+                Text(
+                    text = "Sent to PC: $lastPushedText",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis,
+                    textAlign = TextAlign.Center
+                )
+            }
+
+            Spacer(modifier = Modifier.height(4.dp))
 
             Button(
                 onClick = onScanClick,
-                modifier = Modifier.fillMaxWidth(0.75f)
+                modifier = Modifier.fillMaxWidth(0.85f)
             ) {
                 Text("Scan PC QR Code")
             }
 
             OutlinedButton(
                 onClick = onManualEntryClick,
-                modifier = Modifier.fillMaxWidth(0.75f)
+                modifier = Modifier.fillMaxWidth(0.85f)
             ) {
                 Text("Enter Address Manually")
             }
@@ -246,7 +372,7 @@ class MainActivity : ComponentActivity() {
             Button(
                 onClick = onToggleServiceClick,
                 enabled = !serverAddress.isNullOrEmpty() && connectionStatus != ConnectionStatus.CONNECTING,
-                modifier = Modifier.fillMaxWidth(0.75f)
+                modifier = Modifier.fillMaxWidth(0.85f)
             ) {
                 val buttonText = when (connectionStatus) {
                     ConnectionStatus.DISCONNECTED, ConnectionStatus.ERROR -> "Connect"
@@ -256,10 +382,85 @@ class MainActivity : ComponentActivity() {
                 Text(buttonText)
             }
 
-            if (connectionStatus == ConnectionStatus.ERROR) {
-                Spacer(modifier = Modifier.height(4.dp))
+            Button(
+                onClick = onSendClipboardClick,
+                enabled = connectionStatus == ConnectionStatus.CONNECTED,
+                modifier = Modifier.fillMaxWidth(0.85f)
+            ) {
+                Text("Send Clipboard to PC")
+            }
+
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth(0.85f)
+                    .padding(vertical = 4.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween
+            ) {
                 Text(
-                    text = lastError ?: "Connection failed. Check Windows Companion server, Wi-Fi, and address.",
+                    text = "Auto-push clipboard on open",
+                    style = MaterialTheme.typography.bodyMedium
+                )
+                Switch(
+                    checked = autoPushOnFocus,
+                    onCheckedChange = onAutoPushToggle
+                )
+            }
+
+            Card(
+                modifier = Modifier.fillMaxWidth(0.95f)
+            ) {
+                Column(
+                    modifier = Modifier.padding(12.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text("Nearby PCs (mDNS)", style = MaterialTheme.typography.titleSmall)
+                        TextButton(onClick = onToggleDiscoveryClick) {
+                            Text(if (isDiscovering) "Stop" else "Scan LAN")
+                        }
+                    }
+
+                    if (isDiscovering && discoveredDevices.isEmpty()) {
+                        Text(
+                            "Searching for windows-companion on Wi-Fi...",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    } else if (discoveredDevices.isEmpty()) {
+                        Text(
+                            "No devices discovered yet. Tap Scan LAN to search.",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    } else {
+                        discoveredDevices.forEachIndexed { index, device ->
+                            if (index > 0) HorizontalDivider()
+                            Column(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clickable { onDiscoveredDeviceClick(device) }
+                                    .padding(vertical = 6.dp)
+                            ) {
+                                Text(device.name, style = MaterialTheme.typography.bodyMedium)
+                                Text(
+                                    device.displayAddress,
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+
+            if (connectionStatus == ConnectionStatus.ERROR) {
+                Text(
+                    text = lastError ?: "Connection failed. Check windows-companion server, Wi-Fi, and address.",
                     color = MaterialTheme.colorScheme.error,
                     textAlign = TextAlign.Center,
                     style = MaterialTheme.typography.bodySmall
@@ -368,6 +569,18 @@ class MainActivity : ComponentActivity() {
             ?: ""
     }
 
+    private fun saveAutoPushPref(enabled: Boolean) {
+        getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)?.edit()?.apply {
+            putBoolean(KEY_AUTO_PUSH_ON_FOCUS, enabled)
+            apply()
+        }
+    }
+
+    private fun getAutoPushPref(): Boolean {
+        val sharedPref = getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        return sharedPref.getBoolean(KEY_AUTO_PUSH_ON_FOCUS, false)
+    }
+
     private fun showToast(message: String) {
         Toast.makeText(this, message, Toast.LENGTH_SHORT).show()
     }
@@ -377,5 +590,7 @@ class MainActivity : ComponentActivity() {
         private const val PREFS_NAME = "companion_prefs"
         private const val KEY_SERVER_ADDRESS = "server_address"
         private const val LEGACY_KEY_SERVER_IP = "server_ip"
+        private const val KEY_AUTO_PUSH_ON_FOCUS = "auto_push_on_focus"
+        const val ACTION_PUSH_CLIPBOARD_FROM_TILE = "com.kevingeorge.androidcompanion.PUSH_FROM_TILE"
     }
 }

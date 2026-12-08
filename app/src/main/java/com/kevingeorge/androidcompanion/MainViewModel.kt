@@ -5,7 +5,7 @@ import kotlinx.coroutines.flow.StateFlow
 
 /**
  * ViewModel for MainActivity.
- * Exposes shared connection and clipboard sync state from [ClipboardState].
+ * Exposes shared connection, clipboard sync, and mDNS discovery state from [ClipboardState].
  * Author: kevingeorge
  */
 class MainViewModel : ViewModel() {
@@ -14,8 +14,16 @@ class MainViewModel : ViewModel() {
     val serverAddress: StateFlow<String?> = ClipboardState.serverAddress
     val lastError: StateFlow<String?> = ClipboardState.lastError
     val lastSyncedText: StateFlow<String?> = ClipboardState.lastSyncedText
+    val lastPushedText: StateFlow<String?> = ClipboardState.lastPushedText
+    val autoPushOnFocus: StateFlow<Boolean> = ClipboardState.autoPushOnFocus
+    val discoveredDevices: StateFlow<List<DiscoveredDevice>> = ClipboardState.discoveredDevices
+    val isDiscovering: StateFlow<Boolean> = ClipboardState.isDiscovering
 
     fun updateServerAddress(address: String?) {
         ClipboardState.updateServerAddress(address)
+    }
+
+    fun updateAutoPushOnFocus(enabled: Boolean) {
+        ClipboardState.updateAutoPushOnFocus(enabled)
     }
 }

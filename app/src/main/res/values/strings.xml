@@ -1,3 +1,4 @@
 <resources>
     <string name="app_name">android-companion</string>
+    <string name="tile_send_clipboard">Send to PC</string>
 </resources>
