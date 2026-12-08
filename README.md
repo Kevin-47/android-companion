@@ -168,29 +168,75 @@ Development is organized into **4 minimal, high-impact phases** so `android-comp
 
 ---
 
+## Wire Protocol Reference
+
+All WebSocket text frames use a `CompanionMessage` JSON envelope (with automatic plain-text fallback for legacy `clipboard` messages):
+
+```json
+{
+  "type": "clipboard | file_meta | file_chunk | file_complete | notification | command | auth_challenge | auth_response | auth_ok | auth_error | device_info | ping | pong",
+  "payload": "<string or serialized JSON payload>",
+  "timestamp": 1733620000000,
+  "deviceId": "Google Pixel 9"
+}
+```
+
+| `type` | Direction | `payload` Schema |
+| :--- | :--- | :--- |
+| `clipboard` | Bidirectional | Plain clipboard text |
+| `file_meta` | Bidirectional | `{"transferId","fileName","mimeType","sizeBytes","totalChunks"}` |
+| `file_chunk` | Bidirectional | `{"transferId","index","data"}` (Base64 chunk, 48 KB raw) |
+| `file_complete` | Bidirectional | `{"transferId","fileName"}` |
+| `notification` | Android → PC | `{"packageName","appName","title","text","timestamp"}` |
+| `command` | Android → PC | `{"action":"media_play_pause \| media_next \| media_prev \| volume_set \| volume_mute \| lock_pc \| sleep_pc \| open_url","value":"..."}` |
+| `auth_challenge` | PC → Android | `{"nonce":"...","requiresPin":true}` |
+| `auth_response` | Android → PC | `{"token","pin","deviceId","digest"}` (SHA-256 of `nonce:secret`) |
+
+---
+
+## Permissions
+
+| Permission | Purpose |
+| :--- | :--- |
+| `INTERNET`, `ACCESS_NETWORK_STATE` | WebSocket communication and `ConnectivityManager.NetworkCallback` Wi-Fi recovery |
+| `CHANGE_WIFI_MULTICAST_STATE` | mDNS/NSD LAN discovery (`_windows-companion._tcp.`) |
+| `FOREGROUND_SERVICE`, `FOREGROUND_SERVICE_DATA_SYNC`, `POST_NOTIFICATIONS` | Persistent background sync service and file transfer progress alerts |
+| `CAMERA` | Optional ZXing QR code pairing |
+| `BIND_NOTIFICATION_LISTENER_SERVICE` | Optional Android → PC notification mirroring (user-granted in Settings) |
+| `WRITE_EXTERNAL_STORAGE` (`maxSdkVersion="28"`) | Fallback saving to `Downloads/android-companion` on Android 9 (`MediaStore` on Android 10+) |
+
+---
+
 ## How to Use
 
 1. Ensure your Android phone and Windows PC running `windows-companion` are on the **same Wi-Fi network**.
 2. Start the companion server in `windows-companion`.
-3. Open **android-companion** on your phone.
-4. Connect using any of the three methods:
-   - Tap a discovered PC under **Nearby Devices (mDNS)**.
-   - Tap **Scan PC QR Code**.
-   - Tap **Enter Address Manually** (e.g., `192.168.1.10:8081`, default port `8081`).
-5. Copy text on Windows to sync to Android, or use **Send Clipboard to PC**, the **Quick Settings Tile**, or Android's **Share Sheet** to push text to Windows.
+3. Open **android-companion** and connect from the **Sync** tab via:
+   - **Nearby PCs (mDNS)** — tap **Scan LAN** and pick your PC.
+   - **Scan PC QR Code** — supports `ws://`, `wss://`, and JSON QR payloads (`ip`, `port`, `tls`, `token`, `pin`).
+   - **Enter Address Manually** — configure host/IP, optional PC name, `Use TLS (wss://)`, and optional pairing token/PIN.
+   - **Saved PCs** — switch between previously connected PCs with 1 tap or unpin a TOFU certificate.
+4. Use the 4 navigation tabs:
+   - **Sync:** Push clipboard text, share files/images (**Send Files / Images to PC** or Android **Share Sheet**), and track active transfers.
+   - **History:** Browse the 25-item clipboard ring buffer, copy, re-send to PC, or open detected URLs on phone/PC.
+   - **Remote:** Control PC media playback, volume/mute, Lock/Sleep, or open URLs on Windows.
+   - **Mirror:** Grant Notification Access, toggle mirroring, and customize the searchable per-app allowlist.
 
 ---
 
 ## Building & Testing
 
-Built with **Kotlin 2.2.21**, **Jetpack Compose**, **OkHttp 5.2.1**, and **ZXing** (`compileSdk 36`, `minSdk 28`, `targetSdk 34`).
+Built with **Kotlin 2.2.21**, **Jetpack Compose**, **OkHttp 5.2.1**, **Jetpack DataStore 1.1.1**, **Koin 4.0.0**, and **ZXing** (`compileSdk 36`, `minSdk 28`, `targetSdk 34`).
 
 ```bash
 # Build debug APK
 ./gradlew assembleDebug
 
-# Run JVM unit tests (ConnectionConfigTest, CompanionMessageTest)
+# Run JVM unit tests (ConnectionConfigTest, CompanionMessageTest, Phase3ModelsTest, Phase4SecurityAndResilienceTest)
 ./gradlew testDebugUnitTest
+
+# Run Compose UI instrumented tests (requires emulator or connected device)
+./gradlew connectedDebugAndroidTest
 ```
 
 Or open the repository directly in **Android Studio**.
