@@ -1,33 +1,162 @@
 # android-companion
 
-The Android companion app for [Kevin-47/windows-companion](https://github.com/Kevin-47/windows-companion).
+<p align="center">
+  <strong>Seamless LAN bridge between your Android phone and Windows PC.</strong><br/>
+  The official Android companion app for <a href="https://github.com/Kevin-47/windows-companion">Kevin-47/windows-companion</a>.
+</p>
 
-**Author:** `kevingeorge`
+<p align="center">
+  <img src="https://img.shields.io/badge/Kotlin-2.2.21-7F52FF?logo=kotlin&logoColor=white" alt="Kotlin 2.2.21" />
+  <img src="https://img.shields.io/badge/Jetpack%20Compose-Material%203-4285F4?logo=jetpackcompose&logoColor=white" alt="Jetpack Compose" />
+  <img src="https://img.shields.io/badge/Min%20SDK-28%20(Android%209)-3DDC84?logo=android&logoColor=white" alt="Min SDK 28" />
+  <img src="https://img.shields.io/badge/Target%20SDK-34-3DDC84?logo=android&logoColor=white" alt="Target SDK 34" />
+  <img src="https://img.shields.io/badge/Transport-WebSocket%20%2B%20mDNS-0A66C2" alt="WebSocket + mDNS" />
+</p>
+
+---
 
 ## Overview
 
-`android-companion` connects to `windows-companion` over your local Wi-Fi network using WebSockets, enabling real-time clipboard synchronization and laying the foundation for cross-device workflows between Windows and Android.
+`android-companion` connects your Android device to [`windows-companion`](https://github.com/Kevin-47/windows-companion) over your local Wi-Fi network using WebSockets and mDNS auto-discovery. It delivers real-time bidirectional clipboard synchronization today and is architected to expand into file sharing, notification mirroring, and remote PC controls in minimal, focused phases.
 
-## Features (Phases 1 & 2)
+**Author:** `kevingeorge` · **Package:** `com.kevingeorge.androidcompanion`
 
-- **QR Code, Manual & mDNS Pairing:** Pair with `windows-companion` by scanning its QR code, entering `IP:PORT` manually, or discovering nearby PCs over LAN via mDNS (`_windows-companion._tcp.`).
-- **Bidirectional Clipboard Sync:**
-  - **PC → Android:** Foreground service (`ClipboardSyncService`) receives clipboard text from Windows and updates the Android clipboard safely on the main thread.
-  - **Android → PC:** Push your Android clipboard using the **Send Clipboard to PC** button, the **Auto-push clipboard on open** toggle, the **Send to PC** Quick Settings tile, or Android's **Share Sheet** (`text/plain`).
-- **Typed JSON Protocol:** Uses a `CompanionMessage` JSON envelope (`type`, `payload`, `timestamp`, `deviceId`) with automatic fallback for legacy plain-text payloads.
+---
+
+## Key Features
+
+| Capability | Details |
+| :--- | :--- |
+| **Zero-Config LAN Discovery** | Automatically discovers nearby `windows-companion` instances via mDNS/NSD (`_windows-companion._tcp.`) with 1-tap connect. |
+| **Flexible Pairing** | Pair via QR code scan (ZXing), manual `IP:PORT` / URL entry (`ws://`, `wss://`, JSON QR payloads), or mDNS discovery. |
+| **PC → Android Sync** | `ClipboardSyncService` foreground service listens over WebSocket and safely updates the Android `ClipboardManager` on the main thread. |
+| **Android → PC Push** | Push text via **Send Clipboard to PC**, **Auto-push clipboard on open**, **Quick Settings Tile** (`ClipboardTileService`), or Android's **Share Sheet** (`text/plain`). |
+| **Typed JSON Protocol** | `CompanionMessage` JSON envelope (`type`, `payload`, `timestamp`, `deviceId`) with automatic fallback for legacy plain-text frames. |
+
+---
+
+## Architecture
+
+`android-companion` follows a reactive, service-backed architecture: UI and system entry points trigger `ClipboardSyncService`, which owns the OkHttp WebSocket lifecycle and publishes state through `ClipboardState` (`StateFlow`).
+
+```mermaid
+flowchart LR
+    subgraph Entry["UI & System Entry Points"]
+        UI["MainActivity (Compose UI)\n+ ZXing QR Scanner"]
+        VM["MainViewModel"]
+        Tile["ClipboardTileService\n(Quick Settings Tile)"]
+        Share["Android Share Sheet\n(ACTION_SEND text/plain)"]
+    end
+
+    subgraph Core["State, Config & Discovery"]
+        State["ClipboardState\n(MutableStateFlow)"]
+        Config["ConnectionConfig\n(URL / JSON / IP Parser)"]
+        Proto["CompanionMessage\n(Typed JSON Envelope)"]
+        NSD["NsdDiscoveryManager\n(mDNS _windows-companion._tcp.)"]
+    end
+
+    subgraph Service["Background Sync"]
+        FG["ClipboardSyncService\n(Foreground Service + OkHttp WS)"]
+        Clip["Android ClipboardManager"]
+    end
+
+    PC["windows-companion\n(Windows PC on LAN)"]
+
+    UI <--> VM
+    VM <--> State
+    UI --> Config
+    UI --> NSD
+    NSD --> State
+    Tile --> FG
+    Share --> FG
+    UI --> FG
+    FG <--> State
+    FG <--> Proto
+    FG <--> Clip
+    FG <-->|"WebSocket (LAN)"| PC
+```
+
+### Module Layout
+
+```text
+app/src/main/java/com/kevingeorge/androidcompanion/
+├── MainActivity.kt           # Jetpack Compose UI, QR scanner launcher, Share Sheet handler
+├── MainViewModel.kt          # Exposes ClipboardState flows to Compose UI
+├── ClipboardState.kt         # Shared reactive StateFlows & DiscoveredDevice model
+├── ClipboardSyncService.kt   # Foreground WebSocket service & Android ClipboardManager bridge
+├── ClipboardTileService.kt   # Quick Settings tile for one-tap clipboard push
+├── NsdDiscoveryManager.kt    # Android NSD (mDNS) discovery with MulticastLock
+├── CompanionMessage.kt       # Typed JSON protocol (clipboard, ping/pong, command, device_info)
+├── ConnectionConfig.kt       # Flexible endpoint parser (ws/wss/http/host:port/JSON QR)
+├── ConnectionStatus.kt       # DISCONNECTED, CONNECTING, CONNECTED, ERROR
+└── ui/theme/                 # Material 3 color, typography, and theme definitions
+```
+
+---
+
+## Milestones & Roadmap
+
+Development is organized into **4 minimal, high-impact phases** so `android-companion` and `windows-companion` evolve in lockstep without unnecessary complexity.
+
+| Milestone | Phase | Focus | Status |
+| :--- | :--- | :--- | :--- |
+| **M1** | **Phase 1 — Foundation & Stability** | Namespace setup, main-thread clipboard safety, disconnect fix, `ConnectionConfig` parser & unit tests | ✅ Completed |
+| **M2** | **Phase 2 — Bidirectional Sync & Discovery** | `CompanionMessage` JSON protocol, Share Sheet, Quick Settings Tile, mDNS (`NsdDiscoveryManager`) | ✅ Completed |
+| **M3** | **Phase 3 — Rich Sync, Files & Remote Control** | File/image transfer, clipboard history & smart URL actions, notification mirroring & PC remote deck | 🚧 Planned |
+| **M4** | **Phase 4 — Security, Resilience & Architecture** | PIN/token pairing + `wss://` TLS pinning, `NetworkCallback` smart reconnect, `DataStore` & DI | 🚧 Planned |
+
+<details>
+<summary><strong>View Detailed Phase Breakdown</strong></summary>
+
+### Phase 1 — Foundation & Stability ✅
+- Standardized package namespace (`com.kevingeorge.androidcompanion`) and Material 3 theme.
+- Fixed manual **Disconnect** behavior and main-thread `ClipboardManager` updates.
+- Added `ConnectionConfig` parser (`ws://`, `wss://`, `http://`, `host:port`, JSON QR) with `ConnectionConfigTest`.
+
+### Phase 2 — Bidirectional Sync & Auto-Discovery ✅
+- Implemented `CompanionMessage` (`clipboard`, `ping`, `pong`, `command`, `device_info`) with plain-text fallback and `CompanionMessageTest`.
+- Added Android **Share Sheet** (`ACTION_SEND`), **Quick Settings Tile** (`ClipboardTileService`), and **Auto-push on open**.
+- Added zero-config LAN discovery via `NsdDiscoveryManager` (`_windows-companion._tcp.`).
+
+### Phase 3 — Rich Sync, Files & Remote Control 🚧
+- **Bidirectional File & Image Transfer:** Share files/images from Android (`ACTION_SEND` / `ACTION_SEND_MULTIPLE`) and save incoming PC files to `Downloads/android-companion` via `MediaStore`.
+- **Clipboard History & Smart Actions:** Local ring-buffer of recent clips with one-tap copy, re-send, and quick URL open actions.
+- **Notification Mirroring & PC Remote Deck:** Optional `NotificationListenerService` (per-app allowlist) plus a Compose remote control deck (Play/Pause, Next/Prev, Volume, Lock/Sleep) built on `MessageType.COMMAND`.
+
+### Phase 4 — Security, Resilience & Architecture 🚧
+- **Authenticated Pairing & TLS:** 6-digit PIN / pairing token handshake during QR/mDNS pairing and optional `wss://` with local certificate pinning (TOFU).
+- **Smart Network Resilience:** `ConnectivityManager.NetworkCallback` + exponential backoff with jitter to recover seamlessly across Wi-Fi drops.
+- **Persistence & Clean DI:** Migrate preferences to Jetpack `DataStore` (multi-PC saved profiles), extract a repository layer with Hilt/Koin, and add Compose UI tests.
+
+</details>
+
+> See [ROADMAP.md](ROADMAP.md) for the full technical checklist per phase.
+
+---
 
 ## How to Use
 
-1. Ensure your Android device and Windows PC running `windows-companion` are on the **same Wi-Fi network**.
+1. Ensure your Android phone and Windows PC running `windows-companion` are on the **same Wi-Fi network**.
 2. Start the companion server in `windows-companion`.
 3. Open **android-companion** on your phone.
-4. Tap **Scan PC QR Code** (or **Enter Address Manually** with `IP:PORT`, default port `8081`).
-5. Once connected, text copied on your PC will sync to your Android clipboard.
+4. Connect using any of the three methods:
+   - Tap a discovered PC under **Nearby Devices (mDNS)**.
+   - Tap **Scan PC QR Code**.
+   - Tap **Enter Address Manually** (e.g., `192.168.1.10:8081`, default port `8081`).
+5. Copy text on Windows to sync to Android, or use **Send Clipboard to PC**, the **Quick Settings Tile**, or Android's **Share Sheet** to push text to Windows.
 
-## Roadmap
+---
 
-See [ROADMAP.md](ROADMAP.md) for the phased development plan (Phases 2–4) to expand `android-companion` with bidirectional sync, mDNS auto-discovery, file sharing, notification mirroring, and encrypted pairing.
+## Building & Testing
 
-## Building
+Built with **Kotlin 2.2.21**, **Jetpack Compose**, **OkHttp 5.2.1**, and **ZXing** (`compileSdk 36`, `minSdk 28`, `targetSdk 34`).
 
-Built with Kotlin and Jetpack Compose in Android Studio (`com.kevingeorge.androidcompanion`). Open the project folder in Android Studio or run `./gradlew assembleDebug` with a configured JDK & Android SDK.
+```bash
+# Build debug APK
+./gradlew assembleDebug
+
+# Run JVM unit tests (ConnectionConfigTest, CompanionMessageTest)
+./gradlew testDebugUnitTest
+```
+
+Or open the repository directly in **Android Studio**.
