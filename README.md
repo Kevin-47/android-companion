@@ -1,36 +1,31 @@
-# TowerToys Companion 📱
+# android-companion
 
-The official Android companion app for the TowerToys desktop application.
+The Android companion app for [Kevin-47/windows-companion](https://github.com/Kevin-47/windows-companion).
 
-## Description
+**Author:** `kevingeorge`
 
-This app connects to the TowerToys desktop utility running on your PC over your local Wi-Fi network. It enables features like clipboard synchronization and enhances the overall TowerToys experience.
+## Overview
 
-## Features (v1.0)
+`android-companion` connects to `windows-companion` over your local Wi-Fi network using WebSockets, enabling real-time clipboard synchronization and laying the foundation for cross-device workflows between Windows and Android.
 
-* **Connect via QR Code:** Easily pair with the TowerToys desktop app by scanning the QR code displayed in the 'Local File Share & Sync Server' module. 📸
-* **Receive PC Clipboard Sync:** Automatically receives text copied on the connected PC and updates the phone's clipboard (requires the app or its background service to be active). 📋➡️📱
+## Features (Phase 1)
 
-## Download ⬇️
+- **QR Code & Manual Pairing:** Pair with `windows-companion` by scanning its QR code (supports `ws://`, `wss://`, `http://`, `host:port`, or JSON payloads) or entering the PC address manually.
+- **PC → Android Clipboard Sync:** Foreground service (`ClipboardSyncService`) receives clipboard text from Windows and updates the Android clipboard safely on the main thread.
+- **Connection Lifecycle & Status:** Live connection state (`Disconnected`, `Connecting`, `Connected`, `Error`), last synced text preview, and manual Connect/Disconnect control.
 
-* **[Download the latest APK (v1.0.0)](https://github.com/DoonMad/TowerToys-Companion/releases/download/v1.0.0/app-debug.apk)**
+## How to Use
 
-## How to Use 🤔
+1. Ensure your Android device and Windows PC running `windows-companion` are on the **same Wi-Fi network**.
+2. Start the companion server in `windows-companion`.
+3. Open **android-companion** on your phone.
+4. Tap **Scan PC QR Code** (or **Enter Address Manually** with `IP:PORT`, default port `8081`).
+5. Once connected, text copied on your PC will sync to your Android clipboard.
 
-1.  Ensure your phone and PC running TowerToys are connected to the **same Wi-Fi network**. 📶
-2.  Open the TowerToys desktop application on your PC.
-3.  Navigate to the 'Local File Share & Sync Server' module and click **"Start Server"**. ▶️
-4.  Open the TowerToys Companion app on your phone.
-5.  Tap the **"Scan PC QR Code"** button and scan the QR code displayed on your PC screen. 🤳
-6.  The app will connect, and the status should change to "Connected". Clipboard text copied on the PC will now be sent to your phone. ✅
+## Roadmap
 
-## Desktop Application 🖥️
+See [ROADMAP.md](ROADMAP.md) for the phased development plan (Phases 2–4) to expand `android-companion` with bidirectional sync, mDNS auto-discovery, file sharing, notification mirroring, and encrypted pairing.
 
-This is the companion app for the main TowerToys desktop utility (built with C++/Qt).
+## Building
 
-Find the main TowerToys desktop app repository here:
-`https://github.com/DoonMad/TowerToys`
-
-## Building ⚙️
-
-This project is built using Android Studio with Kotlin. Open the project folder in Android Studio to build or modify the app.
+Built with Kotlin and Jetpack Compose in Android Studio (`com.kevingeorge.androidcompanion`). Open the project folder in Android Studio or run `./gradlew assembleDebug` with a configured JDK & Android SDK.
