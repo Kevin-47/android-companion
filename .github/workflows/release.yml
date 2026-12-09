@@ -64,9 +64,13 @@ jobs:
           echo "apk_path=${APK_DEST}" >> "$GITHUB_OUTPUT"
 
       - name: Create GitHub Release
-        uses: softprops/action-github-release@v2
-        with:
-          tag_name: ${{ steps.asset.outputs.tag }}
-          name: "android-companion ${{ steps.asset.outputs.tag }}"
-          generate_release_notes: true
-          files: ${{ steps.asset.outputs.apk_path }}
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          TAG="${{ steps.asset.outputs.tag }}"
+          APK="${{ steps.asset.outputs.apk_path }}"
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" "$APK" --clobber
+          else
+            gh release create "$TAG" "$APK" --title "android-companion $TAG" --generate-notes
+          fi
